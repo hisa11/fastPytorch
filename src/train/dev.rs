@@ -56,8 +56,9 @@ impl Dev {
         gpu.bind()?;
         // FPT_GEMM_EXACT: 3xTF32 GEMMs (about fp32 accuracy, 3x the tensor-core work)
         let exact = std::env::var_os("FPT_GEMM_EXACT").is_some();
-        // flash::SRC is appended so its kernels share the typedefs and helpers of kernels::SRC
-        let src = format!("{}\n{}", super::kernels::SRC, super::flash::SRC);
+        // flash::SRC and norm::SRC are appended so their kernels share the typedefs and
+        // helpers of kernels::SRC
+        let src = format!("{}\n{}\n{}", super::kernels::SRC, super::flash::SRC, super::norm::SRC);
         let cubin = gpu.compile(&src, &["-std=c++17", if exact { "-DGEMM3X=1" } else { "-DGEMM3X=0" }])?;
         let cu = &gpu.cu;
         let mut module = std::ptr::null_mut();

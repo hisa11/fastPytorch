@@ -12,4 +12,5 @@ pub mod kernels;
 pub mod lora;
 pub mod qft;
 pub mod model;
+pub mod norm;
 pub mod reference;

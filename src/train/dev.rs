@@ -355,14 +355,53 @@ impl Dev {
     /// alone give fewer than two blocks per SM (weight gradients: small output, k = the
     /// tokens), k is split and the partial sums are added by `k_splitk_reduce`.
     fn hgemm(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch) -> Result<(), String> {
-        let name = match (a.kc, b.kc) {
-            (true, true) => "k_hgemm_kk",
-            (true, false) => "k_hgemm_kn",
-            (false, true) => "k_hgemm_mk",
-            (false, false) => "k_hgemm_mn",
+        self.hgemm_e(m, n, k, a, b, c, alpha, beta, batch, Epi::None)
+    }
+
+    /// `x W^T` (`a`, `b` k-contiguous; n = 2F columns of (gate, up) pairs, i.e. the
+    /// rows of W interleaved) into `gu`, and in the same pass `h[r ldh + j] =
+    /// silu(gu[r, 2j]) gu[r, 2j + 1]`.  Ok(false), doing nothing, when the fused kernel
+    /// does not apply (TF32 GEMMs, odd n, misaligned gu): the caller runs the GEMM and
+    /// `k_swiglu` itself.
+    pub fn gemm_swiglu(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, gu: Gm, h: CUdeviceptr, ldh: usize) -> Result<bool, String> {
+        if !self.gemm_bf16.get() || !a.kc || !b.kc || n % 2 != 0 || gu.ptr % 8 != 0 || gu.ld % 2 != 0 {
+            return Ok(false);
+        }
+        self.hgemm_e(m, n, k, a, b, gu, 1.0, 0.0, Batch::ONE, Epi::Swiglu(h, ldh))?;
+        Ok(true)
+    }
+
+    /// The SwiGLU backward fused into the GEMM that makes its input gradient: dF = dY
+    /// W_dn (`a` k-contiguous, `b` n-contiguous; n = F features) is not stored; instead
+    /// `dgu` (2F columns, (gate, up) pairs) = d(gate, up) + beta dgu, from the pairs in
+    /// `gu` (row stride `ldgu`).  Ok(false), doing nothing, when it does not apply (TF32
+    /// GEMMs, rows not 16-byte aligned).
+    pub fn gemm_dswiglu(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, dgu: Gm, gu: CUdeviceptr, ldgu: usize, beta: f32) -> Result<bool, String> {
+        let al16 = |p: CUdeviceptr, ld: usize| p % 16 == 0 && ld % 4 == 0;
+        if !self.gemm_bf16.get() || !a.kc || b.kc || !al16(dgu.ptr, dgu.ld) || !al16(gu, ldgu) {
+            return Ok(false);
+        }
+        self.hgemm_e(m, n, k, a, b, dgu, 1.0, beta, Batch::ONE, Epi::DSwiglu(gu, ldgu))?;
+        Ok(true)
+    }
+
+    fn hgemm_e(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch, epi: Epi) -> Result<(), String> {
+        let name = match (a.kc, b.kc, epi) {
+            (true, true, Epi::Swiglu(..)) => "k_hgemm_kk_swiglu",
+            (true, false, Epi::DSwiglu(..)) => "k_hgemm_kn_dswiglu",
+            (_, _, Epi::Swiglu(..) | Epi::DSwiglu(..)) => return Err("hgemm: fused SwiGLU epilogue in an unsupported layout".into()),
+            (true, true, Epi::None) => "k_hgemm_kk",
+            (true, false, Epi::None) => "k_hgemm_kn",
+            (false, true, Epi::None) => "k_hgemm_mk",
+            (false, false, Epi::None) => "k_hgemm_mn",
+        };
+        let (xp, ldx) = match epi {
+            Epi::None => (0, 0),
+            Epi::Swiglu(p, ld) | Epi::DSwiglu(p, ld) => (p, ld),
         };
         let z = batch.outer * batch.inner;
-        let (ks, kc) = Self::split_k(m, n, k, z, 2 * self.gpu.sms.max(1) as usize);
+        // the fused epilogues work on final sums: no split-K
+        let (ks, kc) = if matches!(epi, Epi::None) { Self::split_k(m, n, k, z, 2 * self.gpu.sms.max(1) as usize) } else { (1, k.max(1)) };
         let ws = if ks > 1 { Some(self.alloc(ks * m * n)?) } else { None };
         // float4 loads need 16-byte aligned rows and batch offsets
         let vec = |g: &Gm| g.ptr % 16 == 0 && g.ld % 4 == 0 && g.so % 4 == 0 && g.si % 4 == 0;
@@ -398,6 +437,8 @@ impl Dev {
                 A::I(kc as i32),
                 A::P(ws.as_ref().map_or(0, |w| w.ptr)),
                 A::I(flags),
+                A::P(xp),
+                A::I(ldx as i32),
             ],
             Some(|| format!("{name} m{m} n{n} k{k} z{z} s{ks}")),
         )?;
@@ -438,6 +479,14 @@ impl Dev {
         let kc = k.div_ceil(best).div_ceil(32) * 32;
         (k.div_ceil(kc), kc)
     }
+}
+
+/// Fused epilogue of `hgemm_e` (the pointer and row stride of its X operand).
+#[derive(Clone, Copy)]
+enum Epi {
+    None,
+    Swiglu(CUdeviceptr, usize),
+    DSwiglu(CUdeviceptr, usize),
 }
 
 /// A GEMM operand: A(m, k) = A[m ld + k] when `kc` (k contiguous) else A[k ld + m];

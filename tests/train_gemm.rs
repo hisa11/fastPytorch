@@ -158,6 +158,162 @@ fn run_case(dev: &'static Dev, c: &Case, bf16: bool, rng_seed: u64) -> Result<f6
     Ok(err / scale)
 }
 
+fn silu64(g: f64) -> f64 {
+    g / (1.0 + (-g).exp())
+}
+
+/// Max |got - want| over the whole buffer (non-finite => inf), divided by `scale`.
+fn max_err(got: &[f32], want: &[f64], scale: f64) -> f64 {
+    let mut err = 0f64;
+    for (g, w) in got.iter().zip(want) {
+        let e = if g.is_finite() { (*g as f64 - w).abs() } else { f64::INFINITY };
+        err = err.max(e);
+    }
+    err / scale
+}
+
+/// `Dev::gemm_swiglu` (bf16): gu = x W^T and h = silu(gate) * up against f64.  `ldh` is the
+/// row stride of h (the padding columns must stay untouched).
+fn run_swiglu(dev: &'static Dev, m: usize, f: usize, k: usize, ldh: usize, seed: u64) -> Result<(f64, f64), String> {
+    let n = 2 * f;
+    let mut rng = Rng::new(seed);
+    let ha = rng.vec(m * k, 1.0);
+    let hb = rng.vec(n * k, 1.0);
+    let hgu = rng.vec(m * n, 1.0);
+    let hh = rng.vec(m * ldh, 1.0);
+    // f64 reference; gu is fully overwritten, h only at [r*ldh + j], j < f
+    let mut gu_ref = vec![0f64; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            gu_ref[i * n + j] = (0..k).map(|l| ha[i * k + l] as f64 * hb[j * k + l] as f64).sum();
+        }
+    }
+    let mut h_ref: Vec<f64> = hh.iter().map(|&v| v as f64).collect();
+    let mut hmax = 0f64;
+    for i in 0..m {
+        for j in 0..f {
+            let v = silu64(gu_ref[i * n + 2 * j]) * gu_ref[i * n + 2 * j + 1];
+            h_ref[i * ldh + j] = v;
+            hmax = hmax.max(v.abs());
+        }
+    }
+    let (amax, bmax) = (1.0f64, 1.0f64); // uniform(-1, 1) inputs, as in `run_case`
+    let gscale = (k as f64).sqrt() * amax * bmax;
+    // h = silu(g) u is a product of two bf16-rounded sums, so its absolute error follows
+    // the larger of g's and u's, times |silu'(g)| <~ 1.1 and |u|; the largest |h| is the
+    // natural yardstick (floored by the GEMM scale so a tiny-m case cannot make it vanish).
+    let hscale = hmax.max(0.1 * gscale);
+
+    let (da, db, dgu, dh) = (dev.upload(&ha)?, dev.upload(&hb)?, dev.upload(&hgu)?, dev.upload(&hh)?);
+    dev.set_gemm_bf16(true);
+    let a = Gm::new(da.ptr, k, true);
+    let b = Gm::new(db.ptr, k, true);
+    let applied = dev.gemm_swiglu(m, n, k, a, b, Gm::new(dgu.ptr, n, true), dh.ptr, ldh)?;
+    if !applied {
+        return Err("gemm_swiglu returned Ok(false) in bf16 mode with aligned operands".into());
+    }
+    let (got_gu, got_h) = (dgu.read()?, dh.read()?);
+    Ok((max_err(&got_gu, &gu_ref, gscale), max_err(&got_h, &h_ref, hscale)))
+}
+
+/// `Dev::gemm_dswiglu` (bf16): dgu = (d gate, d up) + beta dgu from dF = A B (not stored)
+/// and the (gate, up) pairs in gu.  `ld` is the row stride of both dgu and gu.
+fn run_dswiglu(dev: &'static Dev, m: usize, f: usize, k: usize, ld: usize, beta: f32, seed: u64) -> Result<f64, String> {
+    let mut rng = Rng::new(seed);
+    let ha = rng.vec(m * k, 1.0);
+    let hb = rng.vec(k * f, 1.0); // B(k, n) = b[k * f + n]: n contiguous
+    let hgu = rng.vec(m * ld, 3.0);
+    let hd = rng.vec(m * ld, 1.0);
+    let mut want: Vec<f64> = hd.iter().map(|&v| v as f64).collect();
+    let mut dmax = 0f64;
+    for i in 0..m {
+        for j in 0..f {
+            let df: f64 = (0..k).map(|l| ha[i * k + l] as f64 * hb[l * f + j] as f64).sum();
+            let (g, u) = (hgu[i * ld + 2 * j] as f64, hgu[i * ld + 2 * j + 1] as f64);
+            let s = 1.0 / (1.0 + (-g).exp());
+            let dg = df * u * s * (1.0 + g * (1.0 - s));
+            let du = df * g * s;
+            let o = i * ld + 2 * j;
+            want[o] = dg + beta as f64 * hd[o] as f64;
+            want[o + 1] = du + beta as f64 * hd[o + 1] as f64;
+        }
+    }
+    for w in &want {
+        dmax = dmax.max(w.abs());
+    }
+    // padding columns (>= 2F) are in `want` as their initial values: they must stay untouched.
+    // Scale: the largest |d| (the outputs are dF times factors of order |gate| <= 3 or |up|).
+    let scale = dmax.max(1e-3);
+
+    let (da, db, dgu, dd) = (dev.upload(&ha)?, dev.upload(&hb)?, dev.upload(&hgu)?, dev.upload(&hd)?);
+    dev.set_gemm_bf16(true);
+    let a = Gm::new(da.ptr, k, true);
+    let b = Gm::new(db.ptr, f, false);
+    let applied = dev.gemm_dswiglu(m, f, k, a, b, Gm::new(dd.ptr, ld, true), dgu.ptr, ld, beta)?;
+    if !applied {
+        return Err("gemm_dswiglu returned Ok(false) in bf16 mode with aligned operands".into());
+    }
+    Ok(max_err(&dd.read()?, &want, scale))
+}
+
+/// Both fused entry points must return Ok(false) and leave every output byte alone in TF32
+/// mode and when the alignment requirements fail.
+fn check_fused_declines(dev: &'static Dev) -> Result<Vec<String>, String> {
+    let (m, f, k) = (40usize, 32usize, 24usize);
+    let n = 2 * f;
+    let mut rng = Rng::new(77);
+    let ha = rng.vec(m * k, 1.0);
+    let hbk = rng.vec(n * k, 1.0); // swiglu B, k-contiguous
+    let hbn = rng.vec(k * f, 1.0); // dswiglu B, n-contiguous
+    let hgu = rng.vec(m * n + 8, 1.0);
+    let hh = rng.vec(m * f + 8, 1.0);
+    let (da, dbk, dbn) = (dev.upload(&ha)?, dev.upload(&hbk)?, dev.upload(&hbn)?);
+    let (dgu, dh) = (dev.upload(&hgu)?, dev.upload(&hh)?);
+    let mut bad = Vec::new();
+    let a = Gm::new(da.ptr, k, true);
+    let bk = Gm::new(dbk.ptr, k, true);
+    let bn = Gm::new(dbn.ptr, f, false);
+    let same = |what: &str, bad: &mut Vec<String>, applied: bool| -> Result<(), String> {
+        if applied {
+            bad.push(format!("{what}: returned Ok(true), expected Ok(false)"));
+        }
+        if dgu.read()? != hgu || dh.read()? != hh {
+            bad.push(format!("{what}: an output buffer was modified"));
+        }
+        Ok(())
+    };
+    // TF32 mode (skipped when the environment pins bf16)
+    dev.set_gemm_bf16(false);
+    if !dev.gemm_is_bf16() {
+        let r = dev.gemm_swiglu(m, n, k, a, bk, Gm::new(dgu.ptr, n, true), dh.ptr, f)?;
+        same("swiglu tf32", &mut bad, r)?;
+        let r = dev.gemm_dswiglu(m, f, k, a, bn, Gm::new(dh.ptr, 2 * f, true), dgu.ptr, n, 0.0)?;
+        same("dswiglu tf32", &mut bad, r)?;
+    } else {
+        eprintln!("note: FPT_GEMM pins bf16; skipping the TF32 decline checks");
+    }
+    dev.set_gemm_bf16(true);
+    if dev.gemm_is_bf16() {
+        // swiglu: odd n, gu pointer +4 B (not 8-byte aligned), odd gu row stride
+        let r = dev.gemm_swiglu(m, n - 1, k, a, bk, Gm::new(dgu.ptr, n, true), dh.ptr, f)?;
+        same("swiglu odd n", &mut bad, r)?;
+        let r = dev.gemm_swiglu(m, n, k, a, bk, Gm::new(dgu.ptr + 4, n, true), dh.ptr, f)?;
+        same("swiglu gu ptr+4B", &mut bad, r)?;
+        let r = dev.gemm_swiglu(m, n - 2, k, a, bk, Gm::new(dgu.ptr, n - 1, true), dh.ptr, f)?;
+        same("swiglu odd ld", &mut bad, r)?;
+        // dswiglu: dgu / gu pointer +4 B, ld not a multiple of 4 (dgu rows 2F = 64 floats)
+        let r = dev.gemm_dswiglu(m, f, k, a, bn, Gm::new(dh.ptr + 4, 2 * f, true), dgu.ptr, n, 0.0)?;
+        same("dswiglu dgu ptr+4B", &mut bad, r)?;
+        let r = dev.gemm_dswiglu(m, f, k, a, bn, Gm::new(dh.ptr, 2 * f, true), dgu.ptr + 4, n, 0.0)?;
+        same("dswiglu gu ptr+4B", &mut bad, r)?;
+        let r = dev.gemm_dswiglu(m, f, k, a, bn, Gm::new(dh.ptr, 2 * f + 2, true), dgu.ptr, n, 1.0)?;
+        same("dswiglu dgu ld%4!=0", &mut bad, r)?;
+        let r = dev.gemm_dswiglu(m, f, k, a, bn, Gm::new(dh.ptr, 2 * f, true), dgu.ptr, n + 2, 1.0)?;
+        same("dswiglu gu ld%4!=0", &mut bad, r)?;
+    }
+    Ok(bad)
+}
+
 #[test]
 fn train_gemm_matches_f64_reference() {
     if let Err(e) = fpt::gpu::cuda::gpu() {
@@ -379,6 +535,40 @@ fn train_gemm_matches_f64_reference() {
             }
         }
     }
+    // fused SwiGLU epilogues (bf16 only; skipped when the environment pins TF32)
+    dev.set_gemm_bf16(true);
+    if dev.gemm_is_bf16() {
+        let tol = 1.5e-2f64;
+        let mut chk = |name: String, errs: &[(&str, f64)]| {
+            for &(what, e) in errs {
+                let ok = e <= tol;
+                println!("{name:<40} {what}: err {e:.3e} (tol {tol:.1e}) {}", if ok { "ok" } else { "FAIL" });
+                if !ok {
+                    fails.push(format!("{name} {what} err {e:.3e}"));
+                }
+            }
+        };
+        for (i, &(m, f, k, ldh)) in [(4096usize, 1536usize, 512usize, 1536usize), (37, 53, 70, 53), (130, 64, 33, 64), (1, 8, 16, 8), (130, 64, 33, 67)].iter().enumerate() {
+            let (eg, eh) = run_swiglu(dev, m, f, k, ldh, 5000 + i as u64).expect("gemm_swiglu");
+            chk(format!("swiglu m{m} F{f} k{k} ldh{ldh}"), &[("gu", eg), ("h", eh)]);
+        }
+        for (i, &(m, f, k)) in [(4096usize, 1536usize, 512usize), (37, 53, 70), (130, 64, 33)].iter().enumerate() {
+            let ld = (2 * f).div_ceil(4) * 4; // rows must be 16-byte aligned (F = 53: 106 -> 108)
+            for beta in [0.0f32, 1.0] {
+                let e = run_dswiglu(dev, m, f, k, ld, beta, 6000 + i as u64).expect("gemm_dswiglu");
+                chk(format!("dswiglu m{m} F{f} k{k} ld{ld} beta={beta}"), &[("dgu", e)]);
+            }
+        }
+    } else {
+        eprintln!("note: FPT_GEMM/FPT_GEMM_EXACT pins the precision; skipping the fused SwiGLU cases");
+    }
+    for b in check_fused_declines(dev).expect("fused decline checks") {
+        println!("fused decline FAIL: {b}");
+        fails.push(b);
+    }
+    println!("fused SwiGLU decline checks done");
+    // leave the precision as the test found it (default: TF32 unless the environment says otherwise)
+    dev.set_gemm_bf16(false);
     println!(
         "ran {runs} case x precision runs: {} cases x {} precision(s) (bf16 tol 1.5e-2, tf32 tol 2e-3), {} split-K cases asserted, {skipped_prec} skipped",
         cases.len(),

@@ -307,11 +307,18 @@ struct Tile {
     }
   }
 };
-template <bool AK, bool BK>
+// sigm of the SwiGLU kernels below, for the fused epilogues
+FI float hsigm(float x) { return 1.f / (1.f + __expf(-x)); }
+// EPI: 0 = C = alpha AB + beta C.  1 = SwiGLU forward: the columns of AB are (gate, up)
+// pairs (N even, beta 0); C = alpha AB, and X[r ldx + c / 2] = silu(gate) up.  2 =
+// SwiGLU backward: AB (alpha AB) is d(silu(gate) up) for N features; X holds the
+// (gate, up) pairs (2N columns) and C receives their gradients (2N columns, + beta C).
+// The fused epilogues take no split-K, and need 16-byte aligned X and C rows for EPI 2.
+template <bool AK, bool BK, int EPI>
 FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int M, int N,
                    int K, int lda, int ldb, int ldc, i64 a_so, i64 a_si, int a_div, i64 b_so, i64 b_si, int b_div,
                    i64 c_so, i64 c_si, int zin, float alpha, float beta, int ksplit, int kc,
-                   float* __restrict__ ws, int flags) {
+                   float* __restrict__ ws, int flags, float* __restrict__ X, int ldx) {
   __shared__ __align__(16) bf16_t As[2][HTILE];
   __shared__ __align__(16) bf16_t Bs[2][HTILE];
   const int zz = blockIdx.z / ksplit, split = blockIdx.z - zz * ksplit;
@@ -388,6 +395,32 @@ FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, flo
         const int r = m0 + wm + i * 16 + g + h * 8, c = n0 + wn + j * 8 + 2 * t;
         if (r >= M) continue;
         const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+        if (EPI == 1) {
+          if (c + 1 >= N) continue;
+          const float gt = alpha * v0, up = alpha * v1;
+          *(float2*)(C + (i64)r * ldc + c) = make_float2(gt, up);
+          X[(i64)r * ldx + (c >> 1)] = gt * hsigm(gt) * up;
+          continue;
+        }
+        if (EPI == 2) {
+          if (c >= N) continue;
+          const float4 x = *(const float4*)(X + (i64)r * ldx + 2 * c);  // gate c, up c, gate c+1, up c+1
+          const float d0 = alpha * v0, d1 = alpha * v1, s0 = hsigm(x.x), s1 = hsigm(x.z);
+          float4 o = make_float4(d0 * x.y * s0 * (1.f + x.x * (1.f - s0)), d0 * x.x * s0,
+                                 d1 * x.w * s1 * (1.f + x.z * (1.f - s1)), d1 * x.z * s1);
+          float* p = C + (i64)r * ldc + 2 * c;
+          if (c + 1 >= N) {  // odd N: the last feature alone
+            p[0] = beta == 0.f ? o.x : o.x + beta * p[0];
+            p[1] = beta == 0.f ? o.y : o.y + beta * p[1];
+            continue;
+          }
+          if (beta != 0.f) {
+            const float4 q = *(const float4*)p;
+            o.x += beta * q.x, o.y += beta * q.y, o.z += beta * q.z, o.w += beta * q.w;
+          }
+          *(float4*)p = o;
+          continue;
+        }
         // c is even, so a pair is 8-byte aligned when the row stride and base are (flags & 4
         // for C; ws rows are N long)
         if (ksplit > 1) {
@@ -413,18 +446,21 @@ FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, flo
         }
       }
 }
-#define HGEMM_ENTRY(name, ak, bk)                                                                                  \
+#define HGEMM_ENTRY(name, ak, bk, epi)                                                                             \
   extern "C" __global__ void __launch_bounds__(256, HGEMM_MINB)                                                    \
       name(const float* A, const float* B, float* C, int M, int N, int K, int lda, int ldb, int ldc, i64 a_so,     \
            i64 a_si, int a_div, i64 b_so, i64 b_si, int b_div, i64 c_so, i64 c_si, int zin, float alpha,           \
-           float beta, int ksplit, int kc, float* ws, int flags) {                                                 \
-    hgemm_body<ak, bk>(A, B, C, M, N, K, lda, ldb, ldc, a_so, a_si, a_div, b_so, b_si, b_div, c_so, c_si, zin,     \
-                       alpha, beta, ksplit, kc, ws, flags);                                                        \
+           float beta, int ksplit, int kc, float* ws, int flags, float* X, int ldx) {                              \
+    hgemm_body<ak, bk, epi>(A, B, C, M, N, K, lda, ldb, ldc, a_so, a_si, a_div, b_so, b_si, b_div, c_so, c_si,     \
+                            zin, alpha, beta, ksplit, kc, ws, flags, X, ldx);                                      \
   }
-HGEMM_ENTRY(k_hgemm_kk, true, true)
-HGEMM_ENTRY(k_hgemm_kn, true, false)
-HGEMM_ENTRY(k_hgemm_mk, false, true)
-HGEMM_ENTRY(k_hgemm_mn, false, false)
+HGEMM_ENTRY(k_hgemm_kk, true, true, 0)
+HGEMM_ENTRY(k_hgemm_kn, true, false, 0)
+HGEMM_ENTRY(k_hgemm_mk, false, true, 0)
+HGEMM_ENTRY(k_hgemm_mn, false, false, 0)
+// x W_gu^T with the SwiGLU of each (gate, up) column pair; dY W_dn with its backward
+HGEMM_ENTRY(k_hgemm_kk_swiglu, true, true, 1)
+HGEMM_ENTRY(k_hgemm_kn_dswiglu, true, false, 2)
 // C = alpha (sum over the ks partial sums in ws, each M x N) + beta C.  Block (row,
 // column chunk); v4: 4 columns per thread (N % 4 == 0, C rows 16-byte aligned).
 extern "C" __global__ void k_splitk_reduce(const float* __restrict__ ws, float* __restrict__ C, int M, int N,

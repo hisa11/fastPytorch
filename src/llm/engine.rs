@@ -42,6 +42,17 @@ pub struct SpecLink {
     pub draft: bool,
 }
 
+/// A teacher's next-token distributions (`LlmEngine::teacher_topk`): per position its
+/// `k` most likely token ids (ascending), their log-probabilities, and the log of the
+/// probability outside them (-1e30 when none is left).
+#[derive(Clone, Debug, Default)]
+pub struct Teacher {
+    pub k: usize,
+    pub idx: Vec<i32>,
+    pub lp: Vec<f32>,
+    pub tail: Vec<f32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct LlmOptions {
     pub max_ctx: usize,
@@ -119,11 +130,16 @@ pub struct LlmOptions {
     pub no_pfx: bool,
     /// perplexity evaluation (`nll`): needs the exact output layer on the device
     pub ppl: bool,
+    /// with `ppl`: also the KL divergence from a teacher given by its `ppl_k` most
+    /// likely tokens per position (`set_teacher`, `nll_kl`); 0 = off
+    pub ppl_k: usize,
+    /// with `ppl`: keep each chunk's full logits for `teacher_topk` (a teacher engine)
+    pub ppl_dump: bool,
 }
 
 impl Default for LlmOptions {
     fn default() -> Self {
-        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false }
+        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false, ppl_k: 0, ppl_dump: false }
     }
 }
 
@@ -622,6 +638,12 @@ pub struct LlmEngine {
     /// per-slot output rings of batched decoding
     bout: CUdeviceptr,
     nll_buf: CUdeviceptr,
+    /// teacher KL buffers (see `ppl_k`, `ppl_dump`)
+    tk_idx: CUdeviceptr,
+    tk_lp: CUdeviceptr,
+    tk_tail: CUdeviceptr,
+    kl_buf: CUdeviceptr,
+    ppl_log: CUdeviceptr,
     kmu: CUdeviceptr,
     ksum: CUdeviceptr,
     kscl: CUdeviceptr,
@@ -806,6 +828,17 @@ impl LlmEngine {
         let o_nll = take(if ppl { opts.max_ctx * 4 } else { 4 });
         let o_pplpart = take(if ppl { v.div_ceil(128) * pf * 8 } else { 8 });
         let o_ppltgt = take(if ppl { pf * 4 } else { 4 });
+        // teacher KL: the teacher's top-k token ids, log-probabilities and the log of
+        // its remaining mass per position, the student logits at those ids per chunk
+        // token, and the KL per position; teacher mode: a chunk's logits
+        let pk = if ppl { opts.ppl_k } else { 0 };
+        let o_tkidx = take((opts.max_ctx * pk * 4).max(4));
+        let o_tklp = take((opts.max_ctx * pk * 4).max(4));
+        let o_tktail = take(if pk > 0 { opts.max_ctx * 4 } else { 4 });
+        let o_pplstu = take((pf * pk * 4).max(4));
+        let o_klb = take(if pk > 0 { opts.max_ctx * 4 } else { 4 });
+        let dump = ppl && opts.ppl_dump;
+        let o_ppllog = take(if dump { pf * v * 4 } else { 4 });
         let o_out = take(opts.max_ctx * 4);
         let o_log = take(opts.nlog.max(1) * v * 4);
         let o_lga = take(MMAX * v * 4);
@@ -887,6 +920,11 @@ impl LlmEngine {
             kv_bytes: slots * (kc_each + vc_each + 2 * sc_each) + ring * (2 * rg_each + 2 * rgs_each + mb_each),
             bout: rbuf + o_bout as u64,
             nll_buf: rbuf + o_nll as u64,
+            tk_idx: rbuf + o_tkidx as u64,
+            tk_lp: rbuf + o_tklp as u64,
+            tk_tail: rbuf + o_tktail as u64,
+            kl_buf: rbuf + o_klb as u64,
+            ppl_log: rbuf + o_ppllog as u64,
             kmu: rbuf + o_kmu as u64,
             ksum: rbuf + o_ksum as u64,
             kscl: rbuf + o_kscl as u64,
@@ -1143,6 +1181,12 @@ impl LlmEngine {
             ("NLL", format!("0x{:x}ull", rbuf + o_nll as u64)),
             ("PPL_PART", format!("0x{:x}ull", rbuf + o_pplpart as u64)),
             ("PPL_TGT", format!("0x{:x}ull", rbuf + o_ppltgt as u64)),
+            ("TK_IDX", format!("0x{:x}ull", rbuf + o_tkidx as u64)),
+            ("TK_LP", format!("0x{:x}ull", rbuf + o_tklp as u64)),
+            ("TK_TAIL", format!("0x{:x}ull", rbuf + o_tktail as u64)),
+            ("PPL_STU", format!("0x{:x}ull", rbuf + o_pplstu as u64)),
+            ("KLB", format!("0x{:x}ull", rbuf + o_klb as u64)),
+            ("PPL_LOGB", format!("0x{:x}ull", rbuf + o_ppllog as u64)),
             ("KSC", format!("0x{:x}ull", rbuf + o_ks as u64)),
             ("VSC", format!("0x{:x}ull", rbuf + o_vs as u64)),
         ];
@@ -1193,6 +1237,12 @@ impl LlmEngine {
             src += kernels::HACC_SRC;
         }
         if ppl {
+            if pk > 0 {
+                src += &format!("#define PPL_K {pk}\n");
+            }
+            if dump {
+                src += "#define PPL_DUMP 1\n";
+            }
             src += kernels::PPL_SRC;
         }
         if opts.spec.is_some() {
@@ -2049,6 +2099,94 @@ impl LlmEngine {
             ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuMemcpyDtoH_v2)(v.as_mut_ptr() as *mut c_void, self.nll_buf, n * 4) }, "nll DtoH")?;
         }
         Ok(v)
+    }
+
+    /// The teacher distributions of `tokens` (positions 0..len-1, each predicting the
+    /// next token): per position the `k` most likely token ids, their log-probabilities
+    /// and the log of the probability left outside them.  Needs `ppl_dump`.
+    pub fn teacher_topk(&self, tokens: &[u32], k: usize) -> Result<Teacher, String> {
+        if !self.opts.ppl || !self.opts.ppl_dump || self.pf == 0 {
+            return Err("engine was loaded without ppl_dump".into());
+        }
+        let v = self.cfg.vocab;
+        if k == 0 || k > v {
+            return Err(format!("teacher k {k} outside 1..={v}"));
+        }
+        let n = tokens.len().saturating_sub(1);
+        let mut t = Teacher { k, idx: vec![0; n * k], lp: vec![0.0; n * k], tail: vec![0.0; n] };
+        self.begin(tokens)?;
+        let mut logits = vec![0f32; self.pf * v];
+        let mut start = 0;
+        while start < tokens.len() {
+            let nt = (tokens.len() - start).min(self.pf);
+            self.launch_on(if nt == self.pf { "ppl" } else { "pplx" }, 1, std::ptr::null_mut())?;
+            self.sync()?;
+            let rows = nt.min(n.saturating_sub(start));
+            if rows > 0 {
+                ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuMemcpyDtoH_v2)(logits.as_mut_ptr() as *mut c_void, self.ppl_log, rows * v * 4) }, "logits DtoH")?;
+                let (ib, lb, tb) = (&mut t.idx[start * k..(start + rows) * k], &mut t.lp[start * k..(start + rows) * k], &mut t.tail[start..start + rows]);
+                let nth = std::thread::available_parallelism().map_or(4, |x| x.get()).min(rows);
+                let per = rows.div_ceil(nth);
+                std::thread::scope(|sc| {
+                    for (((ic, lc), tc), zc) in ib.chunks_mut(per * k).zip(lb.chunks_mut(per * k)).zip(tb.chunks_mut(per)).zip(logits[..rows * v].chunks(per * v)) {
+                        sc.spawn(move || {
+                            let mut ord: Vec<u32> = Vec::with_capacity(v);
+                            for (r, z) in zc.chunks(v).enumerate() {
+                                let mx = z.iter().fold(f32::MIN, |a, &b| a.max(b));
+                                let lse = mx as f64 + z.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
+                                ord.clear();
+                                ord.extend(0..v as u32);
+                                ord.select_nth_unstable_by(k - 1, |&a, &b| z[b as usize].total_cmp(&z[a as usize]));
+                                let mut top = ord[..k].to_vec();
+                                top.sort_unstable();
+                                let mut mass = 0f64;
+                                for (j, &i) in top.iter().enumerate() {
+                                    let l = z[i as usize] as f64 - lse;
+                                    ic[r * k + j] = i as i32;
+                                    lc[r * k + j] = l as f32;
+                                    mass += l.exp();
+                                }
+                                let rest = 1.0 - mass;
+                                tc[r] = if rest > 1e-12 { rest.ln() as f32 } else { -1e30 };
+                            }
+                        });
+                    }
+                });
+            }
+            start += nt;
+        }
+        Ok(t)
+    }
+
+    /// Uploads the teacher distributions for the next `nll_kl` (positions of the same
+    /// tokens as given to `teacher_topk`).
+    pub fn set_teacher(&self, t: &Teacher) -> Result<(), String> {
+        if !self.opts.ppl || self.opts.ppl_k != t.k || self.pf == 0 {
+            return Err(format!("engine was loaded without ppl_k = {}", t.k));
+        }
+        if t.tail.len() >= self.opts.max_ctx {
+            return Err("teacher longer than the context".into());
+        }
+        let cu = &self.gpu.cu;
+        self.sync()?;
+        upload(cu, self.tk_idx, as_bytes(&t.idx))?;
+        upload(cu, self.tk_lp, as_bytes(&t.lp))?;
+        upload(cu, self.tk_tail, as_bytes(&t.tail))
+    }
+
+    /// `nll` and, per position, the KL divergence of this model's next-token
+    /// distribution from the teacher's (`set_teacher`; its top k plus the rest as one
+    /// outcome).
+    pub fn nll_kl(&self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
+        if self.opts.ppl_k == 0 {
+            return Err("engine was loaded without ppl_k".into());
+        }
+        let nll = self.nll(tokens)?;
+        let mut kl = vec![0f32; nll.len()];
+        if !kl.is_empty() {
+            ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuMemcpyDtoH_v2)(kl.as_mut_ptr() as *mut c_void, self.kl_buf, kl.len() * 4) }, "kl DtoH")?;
+        }
+        Ok((nll, kl))
     }
 
     /// `nll` through the decoding step kernels (steps of `m` tokens, one of `ms`): checks

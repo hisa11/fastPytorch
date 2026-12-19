@@ -46,6 +46,32 @@ fn apply_alt_plan(eng: &LlmEngine, o: &LlmOptions, ab: [u8; 4], spec: &str) -> R
     Ok(in_alt)
 }
 
+/// `--teacher-k k`: the Q4_0 model's top-k next-token distributions on `wins`, from
+/// an engine loaded for that and freed before the caller loads its own (both do not
+/// fit an 8 GB device with the 8B)
+fn teachers(path: &str, wins: &[Vec<u32>], ctx: usize, k: usize) -> Result<Vec<engine::Teacher>, String> {
+    let t0 = std::time::Instant::now();
+    let to = LlmOptions { max_ctx: ctx + 64, lm: LmMode::Exact, ppl: true, ppl_dump: true, ..Default::default() };
+    let eng = LlmEngine::load(path, &to)?;
+    let v: Result<Vec<_>, String> = wins.iter().map(|w| eng.teacher_topk(w, k)).collect();
+    let v = v?;
+    let rest: f64 = v.iter().flat_map(|t| t.tail.iter()).map(|&x| (x as f64).exp()).sum::<f64>() / v.iter().map(|t| t.tail.len()).sum::<usize>() as f64;
+    eprintln!("teacher: top {k} of the Q4_0 model on {} windows ({:.1} s), mean mass outside {rest:.4}", wins.len(), t0.elapsed().as_secs_f64());
+    Ok(v)
+}
+
+/// mean of `x` over all positions and over the second halves (as `ppl` scores)
+fn halves(x: &[f32], ctx: usize, acc: &mut [f64; 4]) {
+    for (p, &v) in x.iter().enumerate() {
+        acc[0] += v as f64;
+        acc[1] += 1.0;
+        if p >= ctx / 2 {
+            acc[2] += v as f64;
+            acc[3] += 1.0;
+        }
+    }
+}
+
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -640,7 +666,15 @@ fn run(args: &[String]) -> Result<(), String> {
             let main_bytes: usize = (0..cfg.n_layer).map(|l| engine::layer_stride(&cfg, o.layer_bits(l), o.w_gs)).sum();
             let like = engine::read_wq_header(opt(&args, "--like").ok_or("--like <file>")?)?;
             let need = main_bytes as i64 - like.layers_bytes(&cfg) as i64;
-            let col = if opt(&args, "--metric") == Some("half") { 6 } else { 5 };
+            // dnll (all positions / second halves) or, from wq-sens --teacher-k, the
+            // KL from the Q4_0 model (columns after `start`)
+            let col = match opt(&args, "--metric").unwrap_or("all") {
+                "all" => 5,
+                "half" => 6,
+                "kl" => 8,
+                "kl_half" => 9,
+                m => return Err(format!("--metric {m}: all, half, kl or kl_half")),
+            };
             // (layer, matrix, alt bits, bytes saved, dnll)
             let mut items: Vec<(usize, usize, u8, i64, f64)> = Vec::new();
             for line in tsv.lines().skip(1) {
@@ -764,9 +798,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
+            let tk_k: usize = opt(&args, "--teacher-k").map(|s| s.parse().map_err(|_| format!("bad --teacher-k {s}"))).transpose()?.unwrap_or(0);
+            let tch = if tk_k > 0 { teachers(path, &wins, ctx, tk_k)? } else { Vec::new() };
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
             o.ppl = true;
+            o.ppl_k = tk_k;
             o.max_ctx = ctx + 64;
             o.w_alt = Some(alt.to_string());
             let ah = engine::read_wq_header(alt)?;
@@ -782,28 +819,37 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => vec![[false; 4]; cfg.n_layer],
             };
             // mean NLL: all positions after the first, and the second halves (as `ppl`)
+            // with --teacher-k also the mean KL from the Q4_0 model (kept in `kls`)
+            let kls = std::cell::Cell::new((0f64, 0f64));
             let score = || -> Result<(f64, f64), String> {
-                let (mut s, mut n, mut sh, mut nh) = (0f64, 0usize, 0f64, 0usize);
-                for w in &wins {
-                    for (p, &x) in eng.nll(w)?.iter().enumerate() {
-                        s += x as f64;
-                        n += 1;
-                        if p >= ctx / 2 {
-                            sh += x as f64;
-                            nh += 1;
-                        }
+                let (mut a, mut k) = ([0f64; 4], [0f64; 4]);
+                for (j, w) in wins.iter().enumerate() {
+                    if tk_k > 0 {
+                        eng.set_teacher(&tch[j])?;
+                        let (nll, kl) = eng.nll_kl(w)?;
+                        halves(&nll, ctx, &mut a);
+                        halves(&kl, ctx, &mut k);
+                    } else {
+                        halves(&eng.nll(w)?, ctx, &mut a);
                     }
                 }
-                Ok((s / n as f64, sh / nh as f64))
+                if tk_k > 0 {
+                    kls.set((k[0] / k[1], k[2] / k[3]));
+                }
+                Ok((a[0] / a[1], a[2] / a[3]))
             };
             let t0 = std::time::Instant::now();
             let (b_all, b_half) = score()?;
+            let (bk_all, bk_half) = kls.get();
+            if tk_k > 0 {
+                eprintln!("base: kl {bk_all:.5} (second halves {bk_half:.5})");
+            }
             let where_s = match skip_n {
                 Some(sk) => format!("after skipping {sk}"),
                 None => "from the end".to_string(),
             };
             eprintln!("base: nll {b_all:.5} (second halves {b_half:.5}), {nwin} windows of {ctx} {where_s}, {:.1} s", t0.elapsed().as_secs_f64());
-            let mut rows = vec!["layer\tmatrix\tbits\talt_bits\tbytes_saved\tdnll_all\tdnll_half\tstart".to_string()];
+            let mut rows = vec![format!("layer\tmatrix\tbits\talt_bits\tbytes_saved\tdnll_all\tdnll_half\tstart{}", if tk_k > 0 { "\tdkl_all\tdkl_half" } else { "" })];
             const NAMES: [&str; 4] = ["qkv", "wo", "gate/up", "down"];
             for l in 0..cfg.n_layer {
                 let lb = o.layer_bits(l);
@@ -820,22 +866,26 @@ fn run(args: &[String]) -> Result<(), String> {
                     let start = in_alt[l][i];
                     eng.use_alt(l, i, !start)?;
                     let (a, h) = score()?;
+                    let (ka, kh) = kls.get();
                     eng.use_alt(l, i, start)?;
                     // Always report the cost of this matrix being at alt bits (main -> alt).
                     let (da, dh) = if start { (b_all - a, b_half - h) } else { (a - b_all, h - b_half) };
+                    let (dka, dkh) = if start { (bk_all - ka, bk_half - kh) } else { (ka - bk_all, kh - bk_half) };
+                    let ktxt = if tk_k > 0 { format!(", dkl {dka:+.5} (halves {dkh:+.5})") } else { String::new() };
                     let (from_b, to_b) = if start { (ah.bits[i], lb[i]) } else { (lb[i], ah.bits[i]) };
                     eprintln!(
-                        "[{:6.0} s] layer {l:2} {:<7} {from_b}->{to_b} ({}): dnll {da:+.5} (halves {dh:+.5}), {saved} bytes",
+                        "[{:6.0} s] layer {l:2} {:<7} {from_b}->{to_b} ({}): dnll {da:+.5} (halves {dh:+.5}){ktxt}, {saved} bytes",
                         t0.elapsed().as_secs_f64(),
                         NAMES[i],
                         if start { "start=alt" } else { "start=main" }
                     );
-                    rows.push(format!("{l}\t{i}\t{}\t{}\t{saved}\t{da:.6}\t{dh:.6}\t{}", lb[i], ah.bits[i], start as u8));
+                    let kcol = if tk_k > 0 { format!("\t{dka:.6}\t{dkh:.6}") } else { String::new() };
+                    rows.push(format!("{l}\t{i}\t{}\t{}\t{saved}\t{da:.6}\t{dh:.6}\t{}{kcol}", lb[i], ah.bits[i], start as u8));
                 }
             }
             // switching everything back must give the base again
             let (a, _) = score()?;
-            eprintln!("check: nll {a:.5} after restoring (base {b_all:.5})");
+            eprintln!("check: nll {a:.5} after restoring (base {b_all:.5}){}", if tk_k > 0 { format!(", kl {:.5} (base {bk_all:.5})", kls.get().0) } else { String::new() });
             if let Some(f) = opt(&args, "--out") {
                 std::fs::write(f, rows.join("\n") + "\n").map_err(|e| format!("{f}: {e}"))?;
                 eprintln!("wrote {f}");
@@ -879,9 +929,21 @@ fn run(args: &[String]) -> Result<(), String> {
             } else {
                 eprintln!("{} tokens ({:.1} s to tokenize), {nwin} windows of {ctx}", toks.len(), t0.elapsed().as_secs_f64());
             }
+            // --teacher-k k: also the mean KL from the Q4_0 model's top-k distributions
+            let tk_k: usize = opt(&args, "--teacher-k").map(|s| s.parse().map_err(|_| format!("bad --teacher-k {s}"))).transpose()?.unwrap_or(0);
+            let window = |w: usize| {
+                let mut win = toks[(skip + w) * ctx..(skip + w + 1) * ctx].to_vec();
+                win[0] = tk.bos;
+                win
+            };
+            if tk_k > 0 && opt(&args, "--decode").is_some() {
+                return Err("--teacher-k goes with the prefill path, not --decode".into());
+            }
+            let tch = if tk_k > 0 { teachers(path, &(0..nwin).map(window).collect::<Vec<_>>(), ctx, tk_k)? } else { Vec::new() };
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
             o.ppl = true;
+            o.ppl_k = tk_k;
             o.max_ctx = ctx + 64;
             if let Some(m) = opt(&args, "--decode").and_then(|t| t.parse::<usize>().ok()) {
                 if !o.ms.contains(&m) {
@@ -917,12 +979,18 @@ fn run(args: &[String]) -> Result<(), String> {
             let (mut sum, mut cnt, mut sum_all, mut cnt_all) = (0f64, 0usize, 0f64, 0usize);
             let mut dump = Vec::new();
             let mut ids = Vec::new();
+            let mut kacc = [0f64; 4];
             for w in 0..nwin {
-                let mut win = toks[(skip + w) * ctx..(skip + w + 1) * ctx].to_vec();
-                win[0] = tk.bos;
+                let win = window(w);
                 ids.extend_from_slice(&win);
                 let nll = match opt(&args, "--decode").and_then(|t| t.parse::<usize>().ok()) {
                     Some(m) => eng.nll_decode(&win, m)?,
+                    None if tk_k > 0 => {
+                        eng.set_teacher(&tch[w])?;
+                        let (nll, kl) = eng.nll_kl(&win)?;
+                        halves(&kl, ctx, &mut kacc);
+                        nll
+                    }
                     None => eng.nll(&win)?,
                 };
                 for (p, &x) in nll.iter().enumerate() {
@@ -951,6 +1019,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     "fp16".to_string()
                 }
             );
+            if tk_k > 0 {
+                println!("kl {:.5} (second halves), {:.5} (all positions) from the Q4_0 model's top {tk_k}", kacc[2] / kacc[3], kacc[0] / kacc[1]);
+            }
             if let Some(f) = opt(&args, "--dump") {
                 let bytes: Vec<u8> = dump.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(f, bytes).map_err(|e| e.to_string())?;

@@ -381,13 +381,25 @@ fn best_scale_h(x: &[f32], wt: &[f32], cb: &[f32], cmax: f32) -> (u16, f32) {
     (bs, best)
 }
 
+/// Choose whether `quantize` uses `best_scale_h` for a matrix of `bits` bits under
+/// `FPT_GPTQ_SCALE`: `"h"` for all widths, `"h2"` for 2-bit matrices only, else off.
+fn scale_mode_uses_h(mode: Option<&str>, bits: u32) -> bool {
+    match mode {
+        Some("h") => true,
+        Some("h2") => bits == 2,
+        _ => false,
+    }
+}
+
 /// GPTQ-round W (rows x k, consumed) to `bits`-bit codebook indices with one fp16
 /// scale per row and `gs` inputs (chosen when the group is reached, from the fed-back
 /// weights, for the least squared error); `u` from `feedback`.
-/// Setting `FPT_GPTQ_SCALE=h` enables Hessian-weighted scale search with a wider
-/// geometric grid, weighted-RMS anchors, and closed-form refinement.
+/// Setting `FPT_GPTQ_SCALE=h` enables Hessian-weighted scale search (with a wider
+/// geometric grid, weighted-RMS anchors, and closed-form refinement) for all widths;
+/// `FPT_GPTQ_SCALE=h2` enables it for 2-bit matrices only.
 pub fn quantize(w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool], bits: u32, gs: usize, cb: &[f32]) -> WqMat {
-    let h_scale = std::env::var("FPT_GPTQ_SCALE").is_ok_and(|v| v == "h");
+    let mode = std::env::var("FPT_GPTQ_SCALE").ok();
+    let h_scale = scale_mode_uses_h(mode.as_deref(), bits);
     quantize_with(w, rows, k, u, dead, bits, gs, cb, h_scale)
 }
 
@@ -867,6 +879,395 @@ mod tests {
                 dt_new - dt_old,
                 (dt_new - dt_old) / dt_old * 100.0
             );
+        }
+    }
+
+    #[test]
+    fn scale_mode_parsing() {
+        assert!(!scale_mode_uses_h(None, 2));
+        assert!(!scale_mode_uses_h(None, 3));
+        assert!(!scale_mode_uses_h(Some(""), 2));
+        assert!(!scale_mode_uses_h(Some("old"), 2));
+        assert!(scale_mode_uses_h(Some("h"), 2));
+        assert!(scale_mode_uses_h(Some("h"), 3));
+        assert!(scale_mode_uses_h(Some("h2"), 2));
+        assert!(!scale_mode_uses_h(Some("h2"), 3));
+        assert!(!scale_mode_uses_h(Some("h2"), 4));
+    }
+
+    /// Experimental scale-search variants for diagnosing why `FPT_GPTQ_SCALE=h`
+    /// slightly hurt 3-bit weights while helping 2-bit weights.
+    #[derive(Clone, Copy)]
+    enum AblateMode {
+        /// Original unweighted linear 16-point grid on [0.55, 1.00].
+        Old,
+        /// Current `best_scale_h`: V_ii^2 weights, 32-pt log grid [0.25, 1.00] + RMS + 2 Lloyd.
+        H,
+        /// (a) Uniform weights (1 for live cols, 0 for dead) + `best_scale_h` grid/refinement.
+        UnitNewGrid,
+        /// (b) V_ii^2 weights + fine linear grid (step 0.01) on [0.55, 1.00] + 2 Lloyd.
+        HFine55,
+        /// (b') V_ii^2 weights + fine linear grid (step 0.01) on [0.25, 1.00] + RMS + 2 Lloyd.
+        HFine25,
+        /// (c) V_ii^2 weights + intra-group feedback simulation for each candidate scale.
+        HFeedback,
+    }
+
+    fn best_scale_h_grid(x: &[f32], wt: &[f32], cb: &[f32], cmax: f32, lo: f32, steps: usize, use_rms: bool) -> (u16, f32) {
+        let mut wt_sum = 0f32;
+        let mut wxx = 0f32;
+        let mut am = 0f32;
+        for (&y, &w) in x.iter().zip(wt.iter()) {
+            if w > 0.0 {
+                wt_sum += w;
+                wxx = (w * y).mul_add(y, wxx);
+                am = am.max(y.abs());
+            }
+        }
+        if wt_sum <= 0.0 || am <= 0.0 || cmax <= 0.0 {
+            return (0u16, 0.0);
+        }
+        let mut mid = [0f32; 7];
+        let nm = cb.len().saturating_sub(1).min(mid.len());
+        for i in 0..nm {
+            mid[i] = 0.5 * (cb[i] + cb[i + 1]);
+        }
+        let mid = &mid[..nm];
+        let s_hi = am / cmax;
+        let mut best = f32::MAX;
+        let mut bs = 0u16;
+        let mut prev = 0u16;
+        let mut try_scale = |cand: f32| {
+            let sh = model::f32_to_f16(cand);
+            if sh == prev {
+                return;
+            }
+            prev = sh;
+            let sf = super::super::gguf::f16_to_f32(sh);
+            if !sf.is_finite() || sf <= 0.0 {
+                return;
+            }
+            let e = weighted_mse_at(x, wt, cb, mid, sf);
+            if e < best {
+                best = e;
+                bs = sh;
+            }
+        };
+        if use_rms {
+            let s_rms = (wxx / wt_sum).sqrt() / cb_eff_rms(cb, cmax);
+            let s_lo = lo * s_hi;
+            if 0.5 * s_rms < s_lo {
+                for m in [0.5f32, 0.7, 0.85, 1.0, 1.2, 1.5] {
+                    let cand = m * s_rms;
+                    if cand > 0.0 && cand < s_lo {
+                        try_scale(cand);
+                    }
+                }
+            }
+        }
+        for i in 0..steps {
+            let r = lo + (1.0 - lo) * (i as f32 / (steps - 1).max(1) as f32);
+            try_scale(s_hi * r);
+        }
+        for _ in 0..2 {
+            let sf = super::super::gguf::f16_to_f32(bs);
+            if !sf.is_finite() || sf <= 0.0 {
+                break;
+            }
+            let inv = 1.0 / sf;
+            let (mut num, mut den) = (0f64, 0f64);
+            for (&y, &w) in x.iter().zip(wt.iter()) {
+                if w > 0.0 {
+                    let q = cb[model::cb_index(cb, y * inv)] as f64;
+                    let wf = w as f64;
+                    num += wf * y as f64 * q;
+                    den += wf * q * q;
+                }
+            }
+            if den <= 0.0 || num <= 0.0 {
+                break;
+            }
+            let sh_new = model::f32_to_f16((num / den) as f32);
+            if sh_new == bs {
+                break;
+            }
+            let sf_new = super::super::gguf::f16_to_f32(sh_new);
+            if !sf_new.is_finite() || sf_new <= 0.0 {
+                break;
+            }
+            let e_new = weighted_mse_at(x, wt, cb, mid, sf_new);
+            if e_new < best {
+                best = e_new;
+                bs = sh_new;
+            } else {
+                break;
+            }
+        }
+        (bs, best)
+    }
+
+    /// Experimental: choose the fp16 scale by simulating intra-group GPTQ feedback
+    /// across columns `i0..i0+gs` and minimizing `sum_j wt[j] * (w_tilde[j] - q[j])^2`.
+    #[allow(clippy::too_many_arguments)]
+    fn best_scale_h_feedback(
+        x: &[f32],
+        w0_grp: &[f32],
+        wt: &[f32],
+        u: &[f32],
+        k: usize,
+        i0: usize,
+        cb: &[f32],
+        cmax: f32,
+    ) -> u16 {
+        let gs = x.len();
+        let mut wt_sum = 0f32;
+        let mut wxx = 0f32;
+        let mut am = 0f32;
+        for (&y, &w) in x.iter().zip(wt.iter()) {
+            if w > 0.0 {
+                wt_sum += w;
+                wxx = (w * y).mul_add(y, wxx);
+                am = am.max(y.abs());
+            }
+        }
+        if wt_sum <= 0.0 || am <= 0.0 || cmax <= 0.0 {
+            return 0u16;
+        }
+        let s_hi = am / cmax;
+        let s_rms = (wxx / wt_sum).sqrt() / cb_eff_rms(cb, cmax);
+        let s_lo = 0.25 * s_hi;
+        let mut cands = Vec::with_capacity(40);
+        if 0.5 * s_rms < s_lo {
+            for m in [0.5f32, 0.7, 0.85, 1.0, 1.2, 1.5] {
+                let cand = m * s_rms;
+                if cand > 0.0 && cand < s_lo {
+                    cands.push(cand);
+                }
+            }
+        }
+        const R_STEP: f32 = 1.045_735_9;
+        let mut r = 0.25f32;
+        for i in 0..32 {
+            let ratio = if i == 31 { 1.0 } else { r };
+            cands.push(s_hi * ratio);
+            r *= R_STEP;
+        }
+        let mut tmp = vec![0f32; gs];
+        let mut best = f64::MAX;
+        let mut bs = 0u16;
+        let mut prev = 0u16;
+        for cand in cands {
+            let sh = model::f32_to_f16(cand);
+            if sh == prev {
+                continue;
+            }
+            prev = sh;
+            let sf = super::super::gguf::f16_to_f32(sh);
+            if !sf.is_finite() || sf <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 / sf;
+            tmp.copy_from_slice(x);
+            let mut e_acc = 0f64;
+            for j in 0..gs {
+                let wj = wt[j];
+                if wj <= 0.0 {
+                    continue;
+                }
+                let q = cb[model::cb_index(cb, tmp[j] * inv)] * sf;
+                let res = (tmp[j] - q) as f64;
+                e_acc += (wj as f64) * res * res;
+                let err = w0_grp[j] - q;
+                let urow = &u[(i0 + j) * k..];
+                for m in j + 1..gs {
+                    tmp[m] = err.mul_add(urow[i0 + m], tmp[m]);
+                }
+            }
+            if e_acc < best {
+                best = e_acc;
+                bs = sh;
+            }
+        }
+        bs
+    }
+
+    fn quantize_ablate(
+        mut w: Vec<f32>,
+        rows: usize,
+        k: usize,
+        u: &[f32],
+        dead: &[bool],
+        bits: u32,
+        gs: usize,
+        cb: &[f32],
+        mode: AblateMode,
+    ) -> WqMat {
+        const B: usize = 128;
+        let ng = k / gs;
+        let mut codes = vec![0u8; rows * k];
+        let mut scales = vec![0u16; rows * ng];
+        let cmax = cb.iter().fold(0f32, |a, &b| a.max(b.abs()));
+        for r in 0..rows {
+            for i in 0..k {
+                if dead[i] {
+                    w[r * k + i] = 0.0;
+                }
+            }
+        }
+        let mut h_wt = vec![0f32; k];
+        let mut unit_wt = vec![0f32; k];
+        for g in 0..ng {
+            let off = g * gs;
+            let mut dmax = 0f32;
+            for j in 0..gs {
+                if !dead[off + j] {
+                    dmax = dmax.max(u[(off + j) * k + (off + j)].abs());
+                    unit_wt[off + j] = 1.0;
+                }
+            }
+            if dmax > 0.0 {
+                let inv = 1.0 / dmax;
+                for j in 0..gs {
+                    if !dead[off + j] {
+                        let v = u[(off + j) * k + (off + j)] * inv;
+                        h_wt[off + j] = v * v;
+                    }
+                }
+            }
+        }
+        let w0 = w.clone();
+        let mut e = vec![0f32; rows * B];
+        let mut sinv = vec![0f32; rows];
+        let mut sf = vec![0f32; rows];
+        for c0 in (0..k).step_by(B) {
+            for i in c0..c0 + B {
+                if i % gs == 0 {
+                    for r in 0..rows {
+                        let x = &w[r * k + i..r * k + i + gs];
+                        let w0g = &w0[r * k + i..r * k + i + gs];
+                        let sh = match mode {
+                            AblateMode::Old => model::best_scale(x, cb, cmax).0,
+                            AblateMode::H => best_scale_h(x, &h_wt[i..i + gs], cb, cmax).0,
+                            AblateMode::UnitNewGrid => best_scale_h(x, &unit_wt[i..i + gs], cb, cmax).0,
+                            AblateMode::HFine55 => best_scale_h_grid(x, &h_wt[i..i + gs], cb, cmax, 0.55, 46, false).0,
+                            AblateMode::HFine25 => best_scale_h_grid(x, &h_wt[i..i + gs], cb, cmax, 0.25, 76, true).0,
+                            AblateMode::HFeedback => best_scale_h_feedback(x, w0g, &h_wt[i..i + gs], u, k, i, cb, cmax),
+                        };
+                        scales[r * ng + i / gs] = sh;
+                        let s = super::super::gguf::f16_to_f32(sh);
+                        sf[r] = s;
+                        sinv[r] = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    }
+                }
+                let urow = &u[i * k..i * k + c0 + B];
+                for r in 0..rows {
+                    let row = &mut w[r * k..r * k + c0 + B];
+                    let q = model::cb_index(cb, row[i] * sinv[r]);
+                    codes[r * k + i] = q as u8;
+                    let err = w0[r * k + i] - cb[q] * sf[r];
+                    e[r * B + i - c0] = err;
+                    for j in i + 1..c0 + B {
+                        row[j] = err.mul_add(urow[j], row[j]);
+                    }
+                }
+            }
+            let c1 = c0 + B;
+            if c1 < k {
+                for r in 0..rows {
+                    for m in 0..B {
+                        let em = e[r * B + m];
+                        let ur = &u[(c0 + m) * k..];
+                        for j in c1..k {
+                            w[r * k + j] = em.mul_add(ur[j], w[r * k + j]);
+                        }
+                    }
+                }
+            }
+        }
+        WqMat { rows, k, bits, gs, codes, scales }
+    }
+
+    #[test]
+    fn h_scale_ablation_3bit() {
+        let (rows, k, gs) = (64, 256, 128);
+        let seeds: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let modes = [
+            ("old", AblateMode::Old),
+            ("h", AblateMode::H),
+            ("(a)wt1+new", AblateMode::UnitNewGrid),
+            ("(b)h+fine55", AblateMode::HFine55),
+            ("(b')h+fine25", AblateMode::HFine25),
+            ("(c)h+fb", AblateMode::HFeedback),
+        ];
+
+        for scenario in ["random", "outlier"] {
+            for &bits in &[3u32, 2u32] {
+                let cb = model::wq_codebook(bits, false);
+                let mut totals = [0f64; 6];
+                let mut wins = [0usize; 6];
+                let mut losses = [0usize; 6];
+                for &seed in &seeds {
+                    let base_seed = if scenario == "random" { seed * 1000 } else { seed * 2000 };
+                    let mut rng = TestRng(base_seed + bits as u64);
+                    let mut col_scale = vec![1.0f32; k];
+                    if scenario == "outlier" {
+                        for &idx in &[3usize, 17, 130, 200] {
+                            col_scale[idx] = 8.0;
+                        }
+                        for &idx in &[10usize, 50, 150, 220] {
+                            col_scale[idx] = 0.05;
+                        }
+                    }
+                    let mut h = make_spd(&mut rng, k, 512, &col_scale);
+                    if scenario == "outlier" {
+                        let dead_col = 77;
+                        for i in 0..k {
+                            h[dead_col * k + i] = 0.0;
+                            h[i * k + dead_col] = 0.0;
+                        }
+                    }
+                    let mut w: Vec<f32> = (0..rows * k).map(|_| rng.normal()).collect();
+                    if scenario == "outlier" {
+                        for r in 0..rows {
+                            for &idx in &[10usize, 50, 150, 220] {
+                                w[r * k + idx] = if (r + idx) % 2 == 0 { 12.0 } else { -12.0 };
+                            }
+                            for &idx in &[3usize, 17, 130, 200] {
+                                w[r * k + idx] *= 4.0;
+                            }
+                        }
+                    }
+                    let (u, dead) = feedback(h.clone(), k, 0.01).unwrap();
+                    let mut errs = [0f64; 6];
+                    for (mi, &(_name, mode)) in modes.iter().enumerate() {
+                        let q = quantize_ablate(w.clone(), rows, k, &u, &dead, bits, gs, &cb, mode);
+                        errs[mi] = weighted_error(&w, &q, &cb, &h);
+                        totals[mi] += errs[mi];
+                    }
+                    for mi in 1..modes.len() {
+                        if errs[mi] < errs[0] {
+                            wins[mi] += 1;
+                        } else if errs[mi] > errs[0] {
+                            losses[mi] += 1;
+                        }
+                    }
+                }
+                eprintln!("=== ablation scenario={scenario} bits={bits} ({} seeds) ===", seeds.len());
+                for (mi, &(name, _)) in modes.iter().enumerate() {
+                    let ratio = totals[mi] / totals[0];
+                    if mi == 0 {
+                        eprintln!("  {name:12} mean={:.6e}  ratio=1.0000", totals[mi] / seeds.len() as f64);
+                    } else {
+                        eprintln!(
+                            "  {name:12} mean={:.6e}  ratio={ratio:.4}  ({:+.2}%)  win/loss={}/{}",
+                            totals[mi] / seeds.len() as f64,
+                            (ratio - 1.0) * 100.0,
+                            wins[mi],
+                            losses[mi]
+                        );
+                    }
+                }
+            }
         }
     }
 }

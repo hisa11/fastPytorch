@@ -333,7 +333,8 @@ impl Tape {
     /// rows of W_gu are (gate, up) pairs (row 2j is gate j, row 2j + 1 up j).  With bf16
     /// GEMMs the SwiGLU runs in the epilogue of the W_gu GEMM, and its backward in the
     /// epilogue of the GEMM that makes its input gradient (`Dev::gemm_swiglu`,
-    /// `Dev::gemm_dswiglu`), so neither gu nor d(act) makes an extra trip to memory.
+    /// `Dev::gemm_dswiglu`): k_swiglu no longer reads gu back, and d(act) is never
+    /// stored (gu itself is still written once and read once by the backward).
     pub fn ffn(&mut self, x: &Tensor, wgu: &Tensor, wdn: &Tensor) -> R<Tensor> {
         let (n, d, f2, o) = (x.rows, x.cols, wgu.rows, wdn.rows);
         let f = f2 / 2;

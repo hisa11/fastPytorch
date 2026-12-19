@@ -149,6 +149,7 @@ pub fn adam_step(dev: &'static Dev, params: &[Param], g: &Grads, opt: &AdamW, lr
 /// The rows of W_gu (k columns each) from [gate rows | up rows] to (gate, up) row
 /// pairs, the layout `Tape::ffn` computes with (`to_pairs`), or back.
 fn gu_pairs(x: &[f32], k: usize, to_pairs: bool) -> Vec<f32> {
+    assert_eq!(x.len() % (2 * k), 0, "gu_pairs: not an even number of rows of {k}");
     let f = x.len() / k / 2;
     let mut y = vec![0.0; x.len()];
     for j in 0..f {

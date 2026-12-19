@@ -256,6 +256,90 @@ fn run_dswiglu(dev: &'static Dev, m: usize, f: usize, k: usize, ld: usize, beta:
     Ok(max_err(&dd.read()?, &want, scale))
 }
 
+/// `Dev::gemm_swiglu` with a padded gu row stride (`ldgu` >= 2F) and a gu pointer advanced by
+/// `gu_pad` floats into a larger buffer.  Everything outside the written gu / h entries must
+/// stay untouched.  Returns (gu err, h err).
+fn run_swiglu_strided(dev: &'static Dev, m: usize, f: usize, k: usize, ldgu: usize, gu_pad: usize, seed: u64) -> Result<(f64, f64), String> {
+    let n = 2 * f;
+    let mut rng = Rng::new(seed);
+    let ha = rng.vec(m * k, 1.0);
+    let hb = rng.vec(n * k, 1.0);
+    let hgu = rng.vec(gu_pad + m * ldgu, 1.0);
+    let hh = rng.vec(m * f, 1.0);
+    let mut gu_ref: Vec<f64> = hgu.iter().map(|&v| v as f64).collect();
+    let mut h_ref: Vec<f64> = hh.iter().map(|&v| v as f64).collect();
+    let mut hmax = 0f64;
+    for i in 0..m {
+        let mut row = vec![0f64; n];
+        for (j, r) in row.iter_mut().enumerate() {
+            *r = (0..k).map(|l| ha[i * k + l] as f64 * hb[j * k + l] as f64).sum();
+            gu_ref[gu_pad + i * ldgu + j] = *r;
+        }
+        for j in 0..f {
+            let v = silu64(row[2 * j]) * row[2 * j + 1];
+            h_ref[i * f + j] = v;
+            hmax = hmax.max(v.abs());
+        }
+    }
+    let gscale = (k as f64).sqrt();
+    let hscale = hmax.max(0.1 * gscale);
+    let (da, db, dgu, dh) = (dev.upload(&ha)?, dev.upload(&hb)?, dev.upload(&hgu)?, dev.upload(&hh)?);
+    dev.set_gemm_bf16(true);
+    let applied = dev.gemm_swiglu(m, n, k, Gm::new(da.ptr, k, true), Gm::new(db.ptr, k, true), Gm::new(dgu.ptr + 4 * gu_pad as u64, ldgu, true), dh.ptr, f)?;
+    if !applied {
+        return Err(format!("gemm_swiglu returned Ok(false) (ldgu {ldgu}, gu_pad {gu_pad})"));
+    }
+    Ok((max_err(&dgu.read()?, &gu_ref, gscale), max_err(&dh.read()?, &h_ref, hscale)))
+}
+
+/// `Dev::gemm_dswiglu` with separate row strides for dgu (`ld_d`) and gu (`ld_g`), a beta, and
+/// optional NaN poisoning: `nan_d` fills the to-be-written dgu entries with NaN (only
+/// meaningful with beta = 0: the old values must not be read), `nan_gpad` fills the padding
+/// columns (>= 2F) of every gu row with NaN.  The padding of dgu must stay untouched.
+#[allow(clippy::too_many_arguments)]
+fn run_dswiglu_strided(dev: &'static Dev, m: usize, f: usize, k: usize, ld_d: usize, ld_g: usize, beta: f32, nan_d: bool, nan_gpad: bool, seed: u64) -> Result<f64, String> {
+    let mut rng = Rng::new(seed);
+    let ha = rng.vec(m * k, 1.0);
+    let hb = rng.vec(k * f, 1.0);
+    let mut hgu = rng.vec(m * ld_g, 3.0);
+    let mut hd = rng.vec(m * ld_d, 1.0);
+    if nan_gpad {
+        for i in 0..m {
+            for c in 2 * f..ld_g {
+                hgu[i * ld_g + c] = f32::NAN;
+            }
+        }
+    }
+    if nan_d {
+        for i in 0..m {
+            for c in 0..2 * f {
+                hd[i * ld_d + c] = f32::NAN;
+            }
+        }
+    }
+    let mut want: Vec<f64> = hd.iter().map(|&v| v as f64).collect();
+    for i in 0..m {
+        for j in 0..f {
+            let df: f64 = (0..k).map(|l| ha[i * k + l] as f64 * hb[l * f + j] as f64).sum();
+            let (g, u) = (hgu[i * ld_g + 2 * j] as f64, hgu[i * ld_g + 2 * j + 1] as f64);
+            let s = 1.0 / (1.0 + (-g).exp());
+            let o = i * ld_d + 2 * j;
+            // beta = 0 must not read the old values (they may be NaN)
+            let (old_g, old_u) = if beta == 0.0 { (0.0, 0.0) } else { (hd[o] as f64, hd[o + 1] as f64) };
+            want[o] = df * u * s * (1.0 + g * (1.0 - s)) + beta as f64 * old_g;
+            want[o + 1] = df * g * s + beta as f64 * old_u;
+        }
+    }
+    let scale = want.iter().fold(0f64, |a, &w| a.max(w.abs())).max(1e-3);
+    let (da, db, dgu, dd) = (dev.upload(&ha)?, dev.upload(&hb)?, dev.upload(&hgu)?, dev.upload(&hd)?);
+    dev.set_gemm_bf16(true);
+    let applied = dev.gemm_dswiglu(m, f, k, Gm::new(da.ptr, k, true), Gm::new(db.ptr, f, false), Gm::new(dd.ptr, ld_d, true), dgu.ptr, ld_g, beta)?;
+    if !applied {
+        return Err(format!("gemm_dswiglu returned Ok(false) (ld_d {ld_d}, ld_g {ld_g})"));
+    }
+    Ok(max_err(&dd.read()?, &want, scale))
+}
+
 /// Both fused entry points must return Ok(false) and leave every output byte alone in TF32
 /// mode and when the alignment requirements fail.
 fn check_fused_declines(dev: &'static Dev) -> Result<Vec<String>, String> {
@@ -558,6 +642,24 @@ fn train_gemm_matches_f64_reference() {
                 let e = run_dswiglu(dev, m, f, k, ld, beta, 6000 + i as u64).expect("gemm_dswiglu");
                 chk(format!("dswiglu m{m} F{f} k{k} ld{ld} beta={beta}"), &[("dgu", e)]);
             }
+        }
+        // padded gu rows; gu pointer 8-byte but not 16-byte aligned (offset by 2 floats)
+        for (i, &(m, f, k, ldgu, pad)) in [(130usize, 64usize, 33usize, 134usize, 0usize), (37, 53, 70, 112, 0), (130, 64, 33, 128, 2), (37, 53, 70, 106, 2), (200, 96, 64, 198, 2)].iter().enumerate() {
+            let (eg, eh) = run_swiglu_strided(dev, m, f, k, ldgu, pad, 7000 + i as u64).expect("gemm_swiglu strided");
+            chk(format!("swiglu m{m} F{f} k{k} ldgu{ldgu} gu+{pad}f"), &[("gu", eg), ("h", eh)]);
+        }
+        // dswiglu: (m, f, k, ld_d, ld_g, beta, nan_d, nan_gpad)
+        let dcases: [(usize, usize, usize, usize, usize, f32, bool, bool, &str); 6] = [
+            (130, 64, 33, 132, 128, 1.0, false, false, "dgu.ld!=ldgu"),
+            (130, 64, 33, 128, 136, 0.0, false, false, "dgu.ld!=ldgu beta=0"),
+            (130, 64, 33, 128, 128, 0.25, false, false, "beta=.25"),
+            (130, 64, 33, 132, 128, 0.0, true, false, "beta=0 dgu NaN"),
+            (37, 53, 70, 108, 116, 0.0, true, true, "odd F, gu pad NaN, beta=0 dgu NaN"),
+            (37, 53, 70, 108, 112, 1.0, false, true, "odd F, gu pad NaN, beta=1"),
+        ];
+        for (i, &(m, f, k, ld_d, ld_g, beta, nan_d, nan_gpad, what)) in dcases.iter().enumerate() {
+            let e = run_dswiglu_strided(dev, m, f, k, ld_d, ld_g, beta, nan_d, nan_gpad, 8000 + i as u64).expect("gemm_dswiglu strided");
+            chk(format!("dswiglu m{m} F{f} k{k} ldd{ld_d} ldg{ld_g} b={beta}"), &[(what, e)]);
         }
     } else {
         eprintln!("note: FPT_GEMM/FPT_GEMM_EXACT pins the precision; skipping the fused SwiGLU cases");

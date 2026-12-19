@@ -375,7 +375,8 @@ impl Dev {
     /// W_dn (`a` k-contiguous, `b` n-contiguous; n = F features) is not stored; instead
     /// `dgu` (2F columns, (gate, up) pairs) = d(gate, up) + beta dgu, from the pairs in
     /// `gu` (row stride `ldgu`).  Ok(false), doing nothing, when it does not apply (TF32
-    /// GEMMs, rows not 16-byte aligned).
+    /// GEMMs, rows not 16-byte aligned).  `dgu` and `gu` must not overlap (both are
+    /// `__restrict__` in the kernel).
     pub fn gemm_dswiglu(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, dgu: Gm, gu: CUdeviceptr, ldgu: usize, beta: f32) -> Result<bool, String> {
         let al16 = |p: CUdeviceptr, ld: usize| p % 16 == 0 && ld % 4 == 0;
         if !self.gemm_bf16.get() || !a.kc || b.kc || !al16(dgu.ptr, dgu.ld) || !al16(gu, ldgu) {

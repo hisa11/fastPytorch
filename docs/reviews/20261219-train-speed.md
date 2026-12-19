@@ -80,3 +80,37 @@ blocker はなかった。速度は `fpt-train gemm-bench` で比べた。29M �
 | 1,000 | 3.1022 | 3.1194 |
 | 1,500 | 2.7529 | 2.7515 |
 | 2,000 | 2.6123 | 2.6091 |
+
+## ラウンド 2 — 要素ごとの処理の融合
+
+開始時点（ラウンド 1 の後）のプロファイルでは、要素ごとの処理が約 31% でした（swiglu 50.8、swiglu_bwd 46.9、adamw 46.2、rms_bwd 38.8、xent 22.4、rope 20.8、add 20.7、rms 12.9 ms。12 ステップあたり）。
+
+### 分担
+
+| 担当 | 内容 | ファイル |
+|---|---|---|
+| Antigravity（Helium High） | RoPE を flash attention に融合（`Tape::attn_rope`）、残差加算と RMSNorm の順伝播を融合（`Tape::add_rms`）、RMSNorm の逆伝播を 2 段の決定的な縮約に書き直し | flash.rs、norm.rs、autograd.rs の該当部分、model.rs の `forward`、tests/train_attn.rs、tests/train_norm.rs |
+| Claude（Opus。テストは Sonnet） | SwiGLU を bf16 GEMM のエピローグに融合（順伝播と逆伝播）、FFN ブロックを 1 つの op（`Tape::ffn`）に | kernels.rs、dev.rs、autograd.rs の `Op::Ffn`、model.rs の W_gu の並び、reference.rs、tests/train_gemm.rs |
+
+- W_gu の行は、メモリ上では (gate, up) のペアの並びにしました。GEMM の出力の隣り合う 2 列が gate と up になり、エピローグで SwiGLU を計算できます。チェックポイントと GGUF は従来どおり [gate | up] のままで、読み込み・保存・書き出しのときに並べ替えます。既存のチェックポイント（rust29m.fptm）の ppl は、旧バイナリと新バイナリで同じ 29.4224 でした。
+
+### Claude → Antigravity（RoPE・add_rms・RMSNorm 逆伝播、コミット 6608313）
+
+| 指摘 | 回答 |
+|---|---|
+| [major] flash.rs — Q/K のタイルを読むたびに精度版 `sincosf` を要素ごとに呼んでいる。dq は K タイルを、dkv は Q タイルを繰り返し回し直すので回数が多い（dq_r64 は 153 → 213 µs）。r64 の 3 カーネルの local 32 B は `sincosf` の遅い経路のスタックの可能性（未確認）→ 位置ごとの cos/sin 表を作って読む | （対応中） |
+| [nit] flash.rs — 逆周波数の計算が `expf`、k_rope（naive の経路）は `__expf` → そろえる | （対応中） |
+
+### Antigravity（Helium XHigh）→ Claude（SwiGLU 融合、コミット c297628・6c01859）
+
+確認済みとされた項目: エピローグの逆伝播の式、float4 のペアの並び、奇数 N の末尾、beta = 0 のときに読まないこと、整列条件、`Op::Ffn` の逆伝播の 4 本の GEMM の形と acc、`gu_pairs` の向きと変換漏れがないこと（LoRA・QFT・推論エンジンは別の経路）。
+
+| 指摘 | 回答 | 根拠・直した場所 |
+|---|---|---|
+| [major] 融合した逆伝播の配線（acc、rg の一部だけ、ld、beta）を直接確かめるテストがない。gradcheck は TF32（非融合）で動く | 採用 | tests/train_ffn.rs を追加（Sonnet）。bf16（融合）と TF32（非融合）の両方で y・dx・dW_gu・dW_dn を f64 参照と比べる。rg の部分集合と勾配の蓄積を含む |
+| [major] `k_hgemm_kn_dswiglu` は DRAM 帯域で律速（gu の読み 50 MB と dgu の書き 50 MB）。gu・act・dgu を bf16 で DRAM に置けば半分になる | 却下（次の段階に回す） | 正しさの問題ではない。bf16 で DRAM に置くには、GEMM の入力の形式をすべて変える必要があり、ラウンド 1 で保留に合意した「bf16 DRAM + cp.async」の作業と同じもの。今回の融合だけで 77.0k → 81.2k tok/s |
+| [nit] `gemm_dswiglu` の dgu と gu は `__restrict__` なので、同じバッファを渡すと未定義動作 | 採用 | dev.rs の doc コメントに明記 |
+| [nit] `Tape::ffn` の doc コメントが実態と違う（gu は書き出して読み戻している） | 採用 | autograd.rs |
+| [nit] 奇数 N で float4 読み込みが範囲内に収まる理由がコメントにない | 採用 | kernels.rs の EPI 2 |
+| [nit] `gu_pairs` が長さを検査していない | 採用 | model.rs に assert |
+| [nit] テストにない条件（8 バイト整列の gu、ld > 2F、dgu の ld ≠ gu の ld、beta = 0.25、beta = 0 で dgu が NaN、gu のパディングが NaN） | 採用 | tests/train_gemm.rs（Sonnet） |

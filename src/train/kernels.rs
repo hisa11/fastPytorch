@@ -404,7 +404,9 @@ FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, flo
         }
         if (EPI == 2) {
           if (c >= N) continue;
-          const float4 x = *(const float4*)(X + (i64)r * ldx + 2 * c);  // gate c, up c, gate c+1, up c+1
+          // gate c, up c, gate c+1, up c+1; in bounds for an odd N too (c even, ldx % 4 == 0,
+          // so 2c + 4 <= ldx), the second pair is then padding and is not stored
+          const float4 x = *(const float4*)(X + (i64)r * ldx + 2 * c);
           const float d0 = alpha * v0, d1 = alpha * v1, s0 = hsigm(x.x), s1 = hsigm(x.z);
           float4 o = make_float4(d0 * x.y * s0 * (1.f + x.x * (1.f - s0)), d0 * x.x * s0,
                                  d1 * x.w * s1 * (1.f + x.z * (1.f - s1)), d1 * x.z * s1);

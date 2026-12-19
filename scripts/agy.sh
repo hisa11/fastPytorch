@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Run the Antigravity CLI (agy) headless, for Claude <-> Antigravity collaboration.
+# agy is started with an emptied environment so the caller's session variables
+# (tokens etc.) are not passed on to it.
+#
+#   scripts/agy.sh [-C dir] [-m plan|edit] [-M model] [-r conversation_id] [-t seconds] (-f prompt-file | "prompt")
+#
+#   -m plan   read-only: review / design / investigation (default)
+#             model: gemini-helium-xhigh ($AGY_PLAN_MODEL)
+#   -m edit   coding: file edits allowed; only the commands in ALLOW (+ $AGY_ALLOW) may run
+#             model: gemini-helium-high ($AGY_EDIT_MODEL)
+#   -M MODEL  override the model (`agy models` lists the ids)
+#   -r ID     continue an earlier conversation (its context is kept)
+#   -t SEC    give up after SEC seconds (default $AGY_TIMEOUT or 1800)
+#
+# Prints "conversation_id: ...", "status: ...", "denied: ..." (only when agy was
+# refused a permission), then Antigravity's response.
+set -euo pipefail
+
+usage() { sed -n '2,17p' "$0" >&2; exit 2; }
+dir=$PWD mode=plan model="" conv="" timeout=${AGY_TIMEOUT:-1800} prompt_file=""
+while getopts "C:m:M:r:t:f:h" o; do
+  case $o in
+    C) dir=$OPTARG ;;
+    m) mode=$OPTARG ;;
+    M) model=$OPTARG ;;
+    r) conv=$OPTARG ;;
+    t) timeout=$OPTARG ;;
+    f) prompt_file=$OPTARG ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+if [ -n "$prompt_file" ]; then prompt=$(cat "$prompt_file"); else prompt=${1:-}; fi
+[ -n "$prompt" ] || usage
+
+# Rules match command prefixes word by word: "command(cargo test)" allows any
+# "cargo test ...".  Globs such as "command(cargo *)" do NOT match.
+READ_ONLY='"command(git status)","command(git diff)","command(git log)","command(git show)"'
+ALLOW="$READ_ONLY"',"command(cargo build)","command(cargo check)","command(cargo test)"'
+[ -n "${AGY_ALLOW:-}" ] && ALLOW="$ALLOW,$AGY_ALLOW"
+
+case $mode in
+  plan) args=(--mode plan --settings "{\"permissions\":{\"allow\":[$READ_ONLY]}}")
+        model=${model:-${AGY_PLAN_MODEL:-gemini-helium-xhigh}} ;;
+  edit) args=(--mode accept-edits --settings "{\"permissions\":{\"allow\":[$ALLOW]}}")
+        model=${model:-${AGY_EDIT_MODEL:-gemini-helium-high}} ;;
+  *) echo "agy.sh: -m must be plan or edit" >&2; exit 2 ;;
+esac
+args+=(--model "$model")
+[ -n "$conv" ] && args+=(-r "$conv")
+echo "agy.sh: mode=$mode model=$model dir=$dir" >&2
+
+out=$(cd "$dir" && env -i \
+  HOME="$HOME" USER="${USER:-$(id -un)}" LANG="${LANG:-C.UTF-8}" TERM=dumb \
+  PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-}" \
+  agy -p "$prompt" "${args[@]}" --output-format json --print-timeout "${timeout}s")
+
+printf '%s' "$out" | /usr/bin/python3 -I -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    d = json.loads(raw)
+except ValueError:
+    print(raw)
+    sys.exit(1)
+print("conversation_id:", d.get("conversation_id"))
+print("status:", d.get("status"))
+if d.get("denied_actions"):
+    print("denied:", json.dumps(d["denied_actions"], ensure_ascii=False))
+print()
+print(d.get("response") or "(empty response)")
+sys.exit(0 if d.get("status") == "SUCCESS" else 1)
+'

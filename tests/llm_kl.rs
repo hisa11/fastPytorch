@@ -3,6 +3,7 @@
 //! (`teacher_topk` with k = vocabulary).  Skipped without a CUDA device or the small
 //! model (models/small/rust29m.gguf, written by `fpt-train`).
 use fpt::llm::engine::{LlmEngine, LlmOptions, LmMode, Teacher};
+use fpt::llm::{gguf::Gguf, tokenizer::Tokenizer};
 
 const MODEL: &str = "models/small/rust29m.gguf";
 
@@ -22,8 +23,22 @@ fn opts(n: usize, k: usize) -> LlmOptions {
     LlmOptions { max_ctx: n + 64, lm: LmMode::Exact, ppl: true, ppl_k: k, ppl_dump: true, ..Default::default() }
 }
 
-/// a full chunk (256) and a partial one
-fn tokens(vocab: usize) -> Vec<u32> {
+/// 300 tokens: a full chunk (256) and a partial one.  `code`: Rust source (the
+/// model's training language) up to 150 tokens, then the same again, where the model
+/// predicts with near certainty; else pseudo-random tokens
+fn tokens(vocab: usize, code: bool) -> Vec<u32> {
+    if code {
+        let tk = Tokenizer::from_gguf(&Gguf::open(MODEL).unwrap()).unwrap();
+        let src = "use std::collections::HashMap;\n\nfn count_words(text: &str) -> HashMap<String, usize> {\n    let mut counts = HashMap::new();\n    for word in text.split_whitespace() {\n        *counts.entry(word.to_lowercase()).or_insert(0) += 1;\n    }\n    counts\n}\n\nfn main() {\n    let text = std::fs::read_to_string(\"input.txt\").expect(\"read failed\");\n    let counts = count_words(&text);\n    let mut v: Vec<_> = counts.into_iter().collect();\n    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));\n    for (word, n) in v.iter().take(10) {\n        println!(\"{word}: {n}\");\n    }\n}\n";
+        let mut t = tk.encode(src);
+        t.truncate(150);
+        let h = t.clone();
+        while t.len() < 300 {
+            t.extend_from_slice(&h);
+        }
+        t.truncate(300);
+        return t;
+    }
     let mut s = 12345u64;
     (0..300)
         .map(|_| {
@@ -52,18 +67,37 @@ fn host_kl(t: &Teacher, top: &Teacher, s: &Teacher, p: usize, v: usize) -> (f64,
 
 #[test]
 fn teacher_kl_matches_host() {
-    if !ready() {
-        return;
+    if ready() {
+        // a 2-level KV cache: a clearly different distribution
+        check(false, LlmOptions { kv8: true, kv_bits: 2, ..opts(300, 64) }, 1e-3);
     }
+}
+
+#[test]
+fn teacher_kl_peaked() {
+    if ready() {
+        // near-certain teacher predictions (the model's rest mass is tiny: a top-k
+        // mass of 1 - tiny must not decide the rest term); int8 KV cache student
+        check(true, LlmOptions { kv8: true, ..opts(300, 64) }, 0.0);
+    }
+}
+
+/// teacher: the model as is; student: `so`; `min_kl` the student's least mean KL
+fn check(code: bool, so: LlmOptions, min_kl: f64) {
     const K: usize = 64;
     // teacher: the model as is; full distributions and the top K from the same run
     let eng = LlmEngine::load(MODEL, &opts(300, K)).unwrap();
     let v = eng.cfg.vocab;
-    let toks = tokens(v);
+    let toks = tokens(v, code);
     let n = toks.len() - 1;
     let full = eng.teacher_topk(&toks, v).unwrap();
     let top = eng.teacher_topk(&toks, K).unwrap();
     assert_eq!((full.tail.len(), top.idx.len()), (n, n * K));
+    if code {
+        let sure = (150..n).filter(|&p| full.lp[p * v + toks[p + 1] as usize] > -0.01).count();
+        eprintln!("{sure} of {} repeated positions predicted with p > 0.99", n - 150);
+        assert!(sure >= 10, "the teacher is not peaked");
+    }
     for p in 0..n {
         // the top K are the K largest, ascending ids, log-probs as in the full run
         let ids = &top.idx[p * K..(p + 1) * K];
@@ -83,8 +117,7 @@ fn teacher_kl_matches_host() {
         assert!((nll[p] - want).abs() < 2e-3 * want.abs().max(1.0), "position {p}: nll {} vs {want}", nll[p]);
     }
     drop(eng);
-    // student: 2-level KV cache, a clearly different distribution
-    let eng = LlmEngine::load(MODEL, &LlmOptions { kv8: true, kv_bits: 2, ..opts(300, K) }).unwrap();
+    let eng = LlmEngine::load(MODEL, &so).unwrap();
     let sfull = eng.teacher_topk(&toks, v).unwrap();
     eng.set_teacher(&top).unwrap();
     let (_, kl) = eng.nll_kl(&toks).unwrap();
@@ -98,5 +131,5 @@ fn teacher_kl_matches_host() {
         sum_exact += exact;
     }
     eprintln!("student mean KL {:.5} (top {K} + rest), exact {:.5}", sum / n as f64, sum_exact / n as f64);
-    assert!(sum / n as f64 > 1e-3, "student too close to the teacher to test anything");
+    assert!(sum / n as f64 >= min_kl, "student too close to the teacher to test anything");
 }

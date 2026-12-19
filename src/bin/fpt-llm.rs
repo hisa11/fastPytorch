@@ -55,7 +55,7 @@ fn teachers(path: &str, wins: &[Vec<u32>], ctx: usize, k: usize) -> Result<Vec<e
     let eng = LlmEngine::load(path, &to)?;
     let v: Result<Vec<_>, String> = wins.iter().map(|w| eng.teacher_topk(w, k)).collect();
     let v = v?;
-    let rest: f64 = v.iter().flat_map(|t| t.tail.iter()).map(|&x| (x as f64).exp()).sum::<f64>() / v.iter().map(|t| t.tail.len()).sum::<usize>() as f64;
+    let rest: f64 = v.iter().flat_map(|t| t.tail.iter()).map(|&x| (x as f64).exp()).sum::<f64>() / v.iter().map(|t| t.tail.len()).sum::<usize>().max(1) as f64;
     eprintln!("teacher: top {k} of the Q4_0 model on {} windows ({:.1} s), mean mass outside {rest:.4}", wins.len(), t0.elapsed().as_secs_f64());
     Ok(v)
 }
@@ -799,6 +799,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => None,
             };
             let tk_k: usize = opt(&args, "--teacher-k").map(|s| s.parse().map_err(|_| format!("bad --teacher-k {s}"))).transpose()?.unwrap_or(0);
+            let ah = engine::read_wq_header(alt)?;
             let tch = if tk_k > 0 { teachers(path, &wins, ctx, tk_k)? } else { Vec::new() };
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
@@ -806,7 +807,6 @@ fn run(args: &[String]) -> Result<(), String> {
             o.ppl_k = tk_k;
             o.max_ctx = ctx + 64;
             o.w_alt = Some(alt.to_string());
-            let ah = engine::read_wq_header(alt)?;
             let eng = LlmEngine::load(path, &o)?;
             let cfg = eng.cfg.clone();
             if let Some(ref set) = only {
@@ -939,7 +939,6 @@ fn run(args: &[String]) -> Result<(), String> {
             if tk_k > 0 && opt(&args, "--decode").is_some() {
                 return Err("--teacher-k goes with the prefill path, not --decode".into());
             }
-            let tch = if tk_k > 0 { teachers(path, &(0..nwin).map(window).collect::<Vec<_>>(), ctx, tk_k)? } else { Vec::new() };
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
             o.ppl = true;
@@ -958,6 +957,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 (None, None) => {}
                 _ => return Err("--alt and --alt-plan go together".into()),
             }
+            let tch = if tk_k > 0 { teachers(path, &(0..nwin).map(window).collect::<Vec<_>>(), ctx, tk_k)? } else { Vec::new() };
             let eng = LlmEngine::load(path, &o)?;
             if let Some(p) = opt(&args, "--alt-plan") {
                 let ab = engine::read_wq_header(o.w_alt.as_deref().ok_or("--alt-plan needs --alt")?)?.bits;

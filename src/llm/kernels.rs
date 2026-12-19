@@ -2373,8 +2373,10 @@ extern "C" __global__ void __launch_bounds__(256) k_had_f(int m, int dyn) { had_
 /// target logit -> NLL[position] (natural log).
 ///
 /// PPL_K (teacher KL): k_pplhead also copies the logits of the teacher's top PPL_K ids
-/// (TK_IDX) that lie in its block to PPL_STU; k_pplred turns them into log-probs and
-/// writes KL(teacher || model) over those ids plus the rest as one outcome -> KLB.
+/// (TK_IDX, ascending) that lie in its block to PPL_STU and sums exp over the block's
+/// other rows (-> PPL_REST, same max as PPL_PART); k_pplred turns them into log-probs
+/// and writes KL(teacher || model) over those ids plus the rest as one outcome -> KLB
+/// (the model's rest mass summed directly, not 1 - top mass).
 /// PPL_DUMP (teacher mode): k_pplhead writes the chunk's logits to PPL_LOGB [PF][V].
 pub const PPL_SRC: &str = r#"
 #define PPL_NRB ((V + 127) / 128)
@@ -2382,7 +2384,7 @@ pub const PPL_SRC: &str = r#"
 extern "C" __global__ void __launch_bounds__(256) k_pplhead(int dyn) {
   constexpr int NB = D / 32, NST = 3, ASZ = 128 * PPL_LDA, BSZ = 64 * 32;
   __shared__ __align__(16) h16 sm[NST * (ASZ + BSZ)];
-  static_assert(NST * (ASZ + BSZ) * 2 >= 128 * 65 * 4, "epilogue tile");
+  static_assert(NST * (ASZ + BSZ) * 2 >= 128 * 65 * 4 + 64 * 16, "epilogue tile and teacher mask");
   const int nt = pf_ntok(dyn), t0 = blockIdx.y * 64, rb = blockIdx.x;
   if (t0 >= nt) return;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -2465,10 +2467,43 @@ extern "C" __global__ void __launch_bounds__(256) k_pplhead(int dyn) {
   for (int r = sub; r < nrow; r += 4) mx = fmaxf(mx, tile[r * 65 + tok]);
   mx = fmaxf(mx, __shfl_xor_sync(FULLMASK, mx, 1));
   mx = fmaxf(mx, __shfl_xor_sync(FULLMASK, mx, 2));
+#ifdef PPL_K
+  // the teacher's ids in this block: logits to PPL_STU, rows marked in a bit mask
+  // (after the tile in shared memory) so the rest can be summed without them
+  u32* tmask = (u32*)(tile + 128 * 65) + tok * 4;
+  if (sub == 0) tmask[0] = tmask[1] = tmask[2] = tmask[3] = 0u;
+  __syncwarp();
+  if (t0 + tok < nt) {
+    const int p = ST_I(0) + t0 + tok;
+    const int* ti = (const int*)TK_IDX + (u64)p * PPL_K;
+    if (p + 1 < ST_I(2) && ti[PPL_K - 1] >= rb * 128 && ti[0] < rb * 128 + nrow) {
+      for (int k = sub; k < PPL_K; k += 4) {
+        const int r = ti[k] - rb * 128;
+        if (r >= 0 && r < nrow) {
+          ((float*)PPL_STU)[(t0 + tok) * PPL_K + k] = tile[r * 65 + tok];
+          atomicOr(tmask + (r >> 5), 1u << (r & 31));
+        }
+      }
+    }
+  }
+  __syncwarp();
+  float sr = 0.f;
+#endif
   float se = 0.f;
-  for (int r = sub; r < nrow; r += 4) se += expf(tile[r * 65 + tok] - mx);
+  for (int r = sub; r < nrow; r += 4) {
+    const float e = expf(tile[r * 65 + tok] - mx);
+    se += e;
+#ifdef PPL_K
+    if (!((tmask[r >> 5] >> (r & 31)) & 1u)) sr += e;
+#endif
+  }
   se += __shfl_xor_sync(FULLMASK, se, 1);
   se += __shfl_xor_sync(FULLMASK, se, 2);
+#ifdef PPL_K
+  sr += __shfl_xor_sync(FULLMASK, sr, 1);
+  sr += __shfl_xor_sync(FULLMASK, sr, 2);
+  if (sub == 0 && t0 + tok < nt) ((float*)PPL_REST)[(u64)rb * PF + t0 + tok] = sr;
+#endif
   if (sub == 0 && t0 + tok < nt) {
     ((float2*)PPL_PART)[(u64)rb * PF + t0 + tok] = make_float2(mx, se);
     const int p = ST_I(0) + t0 + tok;
@@ -2477,18 +2512,6 @@ extern "C" __global__ void __launch_bounds__(256) k_pplhead(int dyn) {
       if (tg >= 0 && tg < nrow) ((float*)PPL_TGT)[t0 + tok] = tile[tg * 65 + tok];
     }
   }
-#ifdef PPL_K
-  if (t0 + tok < nt) {
-    const int p = ST_I(0) + t0 + tok;
-    if (p + 1 < ST_I(2)) {
-      const int* ti = (const int*)TK_IDX + (u64)p * PPL_K;
-      for (int k = sub; k < PPL_K; k += 4) {
-        const int r = ti[k] - rb * 128;
-        if (r >= 0 && r < nrow) ((float*)PPL_STU)[(t0 + tok) * PPL_K + k] = tile[r * 65 + tok];
-      }
-    }
-  }
-#endif
 }
 extern "C" __global__ void __launch_bounds__(256) k_pplred(int dyn) {
   const int tok = blockIdx.x;
@@ -2505,13 +2528,22 @@ extern "C" __global__ void __launch_bounds__(256) k_pplred(int dyn) {
 #pragma unroll
   for (int w = 1; w < 8; ++w) MX = fmaxf(MX, red[w]);
   __syncthreads();
-  float se = 0.f;
+  float se = 0.f, sr = 0.f;
   for (int rb = threadIdx.x; rb < PPL_NRB; rb += blockDim.x) {
     const float2 v = pp[(u64)rb * PF + tok];
-    se += v.y * expf(v.x - MX);
+    const float f = expf(v.x - MX);
+    se += v.y * f;
+#ifdef PPL_K
+    sr += ((const float*)PPL_REST)[(u64)rb * PF + tok] * f;
+#endif
   }
   se = warp_sum(se);
+  __shared__ float red2[8];
   if (lane == 0) red[warp] = se;
+#ifdef PPL_K
+  sr = warp_sum(sr);
+  if (lane == 0) red2[warp] = sr;
+#endif
   __syncthreads();
   float S = 0.f;
 #pragma unroll
@@ -2521,34 +2553,28 @@ extern "C" __global__ void __launch_bounds__(256) k_pplred(int dyn) {
   const float lse = MX + logf(S);
   if (threadIdx.x == 0) ((float*)NLL)[p] = lse - ((const float*)PPL_TGT)[tok];
 #ifdef PPL_K
-  // sum over the top k of p_t (log p_t - log p_s), and the model's mass on them
-  float a = 0.f, ps = 0.f;
+  float R = 0.f;
+#pragma unroll
+  for (int w = 0; w < 8; ++w) R += red2[w];
+  // sum over the top k of p_t (log p_t - log p_s)
+  float a = 0.f;
   for (int k = threadIdx.x; k < PPL_K; k += blockDim.x) {
     const float lt = ((const float*)TK_LP)[(u64)p * PPL_K + k];
-    const float ls = ((const float*)PPL_STU)[tok * PPL_K + k] - lse;
-    a += expf(lt) * (lt - ls);
-    ps += expf(ls);
+    a += expf(lt) * (lt - (((const float*)PPL_STU)[tok * PPL_K + k] - lse));
   }
   a = warp_sum(a);
-  ps = warp_sum(ps);
-  __shared__ float red2[8];
   __syncthreads();
-  if (lane == 0) {
-    red[warp] = a;
-    red2[warp] = ps;
-  }
+  if (lane == 0) red[warp] = a;
   __syncthreads();
   if (threadIdx.x == 0) {
-    float A = 0.f, P = 0.f;
+    float A = 0.f;
 #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-      A += red[w];
-      P += red2[w];
-    }
-    // the rest as one outcome: p_t,rest (log p_t,rest - log p_s,rest)
+    for (int w = 0; w < 8; ++w) A += red[w];
+    // the rest as one outcome: p_t,rest (log p_t,rest - log p_s,rest), the model's
+    // rest mass R / S summed over the rows outside the teacher's top k
     const float lt = ((const float*)TK_TAIL)[p];
     const float pt = expf(lt);
-    ((float*)KLB)[p] = A + (pt > 0.f ? pt * (lt - logf(fmaxf(1.f - P, 1e-30f))) : 0.f);
+    ((float*)KLB)[p] = A + (pt > 0.f ? pt * (lt - (logf(fmaxf(R, 1e-37f)) - logf(S))) : 0.f);
   }
 #endif
 }

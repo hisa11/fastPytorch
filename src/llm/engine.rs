@@ -644,6 +644,8 @@ pub struct LlmEngine {
     tk_tail: CUdeviceptr,
     kl_buf: CUdeviceptr,
     ppl_log: CUdeviceptr,
+    /// positions of the teacher last given to `set_teacher`
+    tk_len: std::cell::Cell<usize>,
     kmu: CUdeviceptr,
     ksum: CUdeviceptr,
     kscl: CUdeviceptr,
@@ -836,6 +838,7 @@ impl LlmEngine {
         let o_tklp = take((opts.max_ctx * pk * 4).max(4));
         let o_tktail = take(if pk > 0 { opts.max_ctx * 4 } else { 4 });
         let o_pplstu = take((pf * pk * 4).max(4));
+        let o_pplrest = take(if pk > 0 { v.div_ceil(128) * pf * 4 } else { 4 });
         let o_klb = take(if pk > 0 { opts.max_ctx * 4 } else { 4 });
         let dump = ppl && opts.ppl_dump;
         let o_ppllog = take(if dump { pf * v * 4 } else { 4 });
@@ -925,6 +928,7 @@ impl LlmEngine {
             tk_tail: rbuf + o_tktail as u64,
             kl_buf: rbuf + o_klb as u64,
             ppl_log: rbuf + o_ppllog as u64,
+            tk_len: std::cell::Cell::new(usize::MAX),
             kmu: rbuf + o_kmu as u64,
             ksum: rbuf + o_ksum as u64,
             kscl: rbuf + o_kscl as u64,
@@ -1185,6 +1189,7 @@ impl LlmEngine {
             ("TK_LP", format!("0x{:x}ull", rbuf + o_tklp as u64)),
             ("TK_TAIL", format!("0x{:x}ull", rbuf + o_tktail as u64)),
             ("PPL_STU", format!("0x{:x}ull", rbuf + o_pplstu as u64)),
+            ("PPL_REST", format!("0x{:x}ull", rbuf + o_pplrest as u64)),
             ("KLB", format!("0x{:x}ull", rbuf + o_klb as u64)),
             ("PPL_LOGB", format!("0x{:x}ull", rbuf + o_ppllog as u64)),
             ("KSC", format!("0x{:x}ull", rbuf + o_ks as u64)),
@@ -2167,11 +2172,16 @@ impl LlmEngine {
         if t.tail.len() >= self.opts.max_ctx {
             return Err("teacher longer than the context".into());
         }
+        if t.idx.len() != t.tail.len() * t.k || t.lp.len() != t.idx.len() {
+            return Err("teacher arrays of different lengths".into());
+        }
         let cu = &self.gpu.cu;
         self.sync()?;
         upload(cu, self.tk_idx, as_bytes(&t.idx))?;
         upload(cu, self.tk_lp, as_bytes(&t.lp))?;
-        upload(cu, self.tk_tail, as_bytes(&t.tail))
+        upload(cu, self.tk_tail, as_bytes(&t.tail))?;
+        self.tk_len.set(t.tail.len());
+        Ok(())
     }
 
     /// `nll` and, per position, the KL divergence of this model's next-token
@@ -2180,6 +2190,9 @@ impl LlmEngine {
     pub fn nll_kl(&self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         if self.opts.ppl_k == 0 {
             return Err("engine was loaded without ppl_k".into());
+        }
+        if self.tk_len.get() != tokens.len().saturating_sub(1) {
+            return Err(format!("teacher for {} positions, tokens give {}", self.tk_len.get(), tokens.len().saturating_sub(1)));
         }
         let nll = self.nll(tokens)?;
         let mut kl = vec![0f32; nll.len()];
@@ -2192,6 +2205,9 @@ impl LlmEngine {
     /// `nll` through the decoding step kernels (steps of `m` tokens, one of `ms`): checks
     /// the decode attention against the prefill one.
     pub fn nll_decode(&self, tokens: &[u32], m: usize) -> Result<Vec<f32>, String> {
+        if self.opts.ppl_k > 0 || self.opts.ppl_dump {
+            return Err("nll_decode does not support ppl_k / ppl_dump".into());
+        }
         if !self.opts.ppl || !self.opts.ms.contains(&m) {
             return Err(format!("engine was loaded without ppl or step size {m}"));
         }

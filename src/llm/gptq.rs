@@ -195,10 +195,203 @@ pub fn feedback(mut h: Vec<f32>, k: usize, damp: f32) -> Result<(Vec<f32>, Vec<b
     Ok((h, dead))
 }
 
+/// Effective unit-variance scale factor for `best_scale_h`'s RMS anchor.
+/// Lloyd-Max codebooks are already normalized for N(0, 1) (factor 1.0); uniform
+/// codebooks scale proportionally to `cmax`.
+#[inline]
+fn cb_eff_rms(cb: &[f32], cmax: f32) -> f32 {
+    match cb.len() {
+        4 => cmax / 1.5104,
+        8 => cmax / 2.1520,
+        _ => 1.0,
+    }
+}
+
+/// Evaluate weighted squared error `sum_j wt[j] * (x[j] - q_j)^2` at scale `sf > 0`
+/// using precomputed codebook midpoints `mid`.
+#[inline]
+fn weighted_mse_at(x: &[f32], wt: &[f32], cb: &[f32], mid: &[f32], sf: f32) -> f32 {
+    match cb.len() {
+        4 => {
+            let (c0, c1, c2, c3) = (cb[0] * sf, cb[1] * sf, cb[2] * sf, cb[3] * sf);
+            let (m0, m1, m2) = (mid[0] * sf, mid[1] * sf, mid[2] * sf);
+            let mut e = 0f32;
+            for (&y, &w) in x.iter().zip(wt.iter()) {
+                let q = if y <= m1 {
+                    if y <= m0 { c0 } else { c1 }
+                } else if y <= m2 {
+                    c2
+                } else {
+                    c3
+                };
+                let d = y - q;
+                e = (w * d).mul_add(d, e);
+            }
+            e
+        }
+        8 => {
+            let (c0, c1, c2, c3) = (cb[0] * sf, cb[1] * sf, cb[2] * sf, cb[3] * sf);
+            let (c4, c5, c6, c7) = (cb[4] * sf, cb[5] * sf, cb[6] * sf, cb[7] * sf);
+            let (m0, m1, m2, m3) = (mid[0] * sf, mid[1] * sf, mid[2] * sf, mid[3] * sf);
+            let (m4, m5, m6) = (mid[4] * sf, mid[5] * sf, mid[6] * sf);
+            let mut e = 0f32;
+            for (&y, &w) in x.iter().zip(wt.iter()) {
+                let q = if y <= m3 {
+                    if y <= m1 {
+                        if y <= m0 { c0 } else { c1 }
+                    } else if y <= m2 {
+                        c2
+                    } else {
+                        c3
+                    }
+                } else if y <= m5 {
+                    if y <= m4 { c4 } else { c5 }
+                } else if y <= m6 {
+                    c6
+                } else {
+                    c7
+                };
+                let d = y - q;
+                e = (w * d).mul_add(d, e);
+            }
+            e
+        }
+        _ => {
+            let inv = 1.0 / sf;
+            let mut e = 0f32;
+            for (&y, &w) in x.iter().zip(wt.iter()) {
+                let d = y - cb[model::cb_index(cb, y * inv)] * sf;
+                e = (w * d).mul_add(d, e);
+            }
+            e
+        }
+    }
+}
+
+/// Hessian-weighted fp16 scale search for a group of fed-back weights `x`.
+///
+/// Each element `j` is weighted by `wt[j]` (normalized `u[i+j, i+j]^2`, zero for dead
+/// columns), matching the exact LDLQ loss `sum_i V_ii^2 * (w_tilde_i - q_i)^2`.
+/// Searches a 32-point geometric grid over `[0.25, 1.00] * max(|x|) / cmax`, adds
+/// weighted-RMS anchors when low-weight outliers push the optimum below that range,
+/// and finishes with up to 2 alternating closed-form scale refinement steps.
+fn best_scale_h(x: &[f32], wt: &[f32], cb: &[f32], cmax: f32) -> (u16, f32) {
+    let mut wt_sum = 0f32;
+    let mut wxx = 0f32;
+    let mut am = 0f32;
+    for (&y, &w) in x.iter().zip(wt.iter()) {
+        if w > 0.0 {
+            wt_sum += w;
+            wxx = (w * y).mul_add(y, wxx);
+            let a = y.abs();
+            if a > am {
+                am = a;
+            }
+        }
+    }
+    if wt_sum <= 0.0 || am <= 0.0 || cmax <= 0.0 {
+        return (0u16, 0.0);
+    }
+
+    let mut mid = [0f32; 7];
+    let nm = cb.len().saturating_sub(1).min(mid.len());
+    for i in 0..nm {
+        mid[i] = 0.5 * (cb[i] + cb[i + 1]);
+    }
+    let mid = &mid[..nm];
+
+    let s_hi = am / cmax;
+    let mut best = f32::MAX;
+    let mut bs = 0u16;
+    let mut prev = 0u16;
+    let mut try_scale = |cand: f32| {
+        let sh = model::f32_to_f16(cand);
+        if sh == prev {
+            return;
+        }
+        prev = sh;
+        let sf = super::gguf::f16_to_f32(sh);
+        if !sf.is_finite() || sf <= 0.0 {
+            return;
+        }
+        let e = weighted_mse_at(x, wt, cb, mid, sf);
+        if e < best {
+            best = e;
+            bs = sh;
+        }
+    };
+
+    // Weighted-RMS anchors for groups whose max is dominated by low-weight outliers
+    let s_rms = (wxx / wt_sum).sqrt() / cb_eff_rms(cb, cmax);
+    let s_lo = 0.25 * s_hi;
+    if 0.5 * s_rms < s_lo {
+        for m in [0.5f32, 0.7, 0.85, 1.0, 1.2, 1.5] {
+            let cand = m * s_rms;
+            if cand > 0.0 && cand < s_lo {
+                try_scale(cand);
+            }
+        }
+    }
+
+    // 32-point geometric grid over [0.25, 1.00] * (am / cmax) (~4.6% relative step)
+    const R_STEP: f32 = 1.045_735_9;
+    let mut r = 0.25f32;
+    for i in 0..32 {
+        let ratio = if i == 31 { 1.0 } else { r };
+        try_scale(s_hi * ratio);
+        r *= R_STEP;
+    }
+
+    // Up to 2 steps of closed-form optimal scale refinement (Lloyd update)
+    for _ in 0..2 {
+        let sf = super::gguf::f16_to_f32(bs);
+        if !sf.is_finite() || sf <= 0.0 {
+            break;
+        }
+        let inv = 1.0 / sf;
+        let (mut num, mut den) = (0f64, 0f64);
+        for (&y, &w) in x.iter().zip(wt.iter()) {
+            if w > 0.0 {
+                let q = cb[model::cb_index(cb, y * inv)] as f64;
+                let wf = w as f64;
+                num += wf * y as f64 * q;
+                den += wf * q * q;
+            }
+        }
+        if den <= 0.0 || num <= 0.0 {
+            break;
+        }
+        let sh_new = model::f32_to_f16((num / den) as f32);
+        if sh_new == bs {
+            break;
+        }
+        let sf_new = super::gguf::f16_to_f32(sh_new);
+        if !sf_new.is_finite() || sf_new <= 0.0 {
+            break;
+        }
+        let e_new = weighted_mse_at(x, wt, cb, mid, sf_new);
+        if e_new < best {
+            best = e_new;
+            bs = sh_new;
+        } else {
+            break;
+        }
+    }
+
+    (bs, best)
+}
+
 /// GPTQ-round W (rows x k, consumed) to `bits`-bit codebook indices with one fp16
 /// scale per row and `gs` inputs (chosen when the group is reached, from the fed-back
 /// weights, for the least squared error); `u` from `feedback`.
-pub fn quantize(mut w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool], bits: u32, gs: usize, cb: &[f32]) -> WqMat {
+/// Setting `FPT_GPTQ_SCALE=h` enables Hessian-weighted scale search with a wider
+/// geometric grid, weighted-RMS anchors, and closed-form refinement.
+pub fn quantize(w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool], bits: u32, gs: usize, cb: &[f32]) -> WqMat {
+    let h_scale = std::env::var("FPT_GPTQ_SCALE").is_ok_and(|v| v == "h");
+    quantize_with(w, rows, k, u, dead, bits, gs, cb, h_scale)
+}
+
+fn quantize_with(mut w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool], bits: u32, gs: usize, cb: &[f32], h_scale: bool) -> WqMat {
     const B: usize = 128;
     assert!(k % B == 0 && B % gs == 0 || gs % B == 0, "group / block");
     let ng = k / gs;
@@ -212,6 +405,36 @@ pub fn quantize(mut w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool]
             }
         }
     }
+    // Precompute per-group normalized LDLQ diagonal weights V_ii^2 = u[i, i]^2
+    // (normalized per group to avoid f32 overflow/underflow; dead columns get 0).
+    let h_wt: Vec<f32> = if h_scale {
+        let mut wt = vec![0f32; k];
+        for g in 0..ng {
+            let off = g * gs;
+            let mut dmax = 0f32;
+            for j in 0..gs {
+                if !dead[off + j] {
+                    let d = u[(off + j) * k + (off + j)].abs();
+                    if d > dmax {
+                        dmax = d;
+                    }
+                }
+            }
+            if dmax > 0.0 {
+                let inv = 1.0 / dmax;
+                for j in 0..gs {
+                    if !dead[off + j] {
+                        let v = u[(off + j) * k + (off + j)] * inv;
+                        wt[off + j] = v * v;
+                    }
+                }
+            }
+        }
+        wt
+    } else {
+        Vec::new()
+    };
+    let h_wt = &h_wt;
     let nt = nthreads();
     let w0 = w.clone();
     // rows in slices of a multiple of 4
@@ -230,7 +453,11 @@ pub fn quantize(mut w: Vec<f32>, rows: usize, k: usize, u: &[f32], dead: &[bool]
                         if i % gs == 0 {
                             for r in 0..nr {
                                 let x = &wc[r * k + i..r * k + i + gs];
-                                let (sh, _) = model::best_scale(x, cb, cmax);
+                                let (sh, _) = if h_scale {
+                                    best_scale_h(x, &h_wt[i..i + gs], cb, cmax)
+                                } else {
+                                    model::best_scale(x, cb, cmax)
+                                };
                                 scs[r * ng + i / gs] = sh;
                                 let s = super::gguf::f16_to_f32(sh);
                                 sf[r] = s;
@@ -342,6 +569,50 @@ pub fn weighted_error(w: &[f32], q: &WqMat, cb: &[f32], h: &[f32]) -> f64 {
 mod tests {
     use super::*;
 
+    struct TestRng(u64);
+    impl TestRng {
+        fn u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn uniform(&mut self) -> f32 {
+            (self.u32() >> 8) as f32 / (1u32 << 24) as f32
+        }
+        /// Approximate standard normal (sum of 12 uniforms - 6).
+        fn normal(&mut self) -> f32 {
+            let mut s = -6.0f32;
+            for _ in 0..12 {
+                s += self.uniform();
+            }
+            s
+        }
+    }
+
+    /// Build a correlated SPD matrix H = X X^T / m (k x k) with optional column scales.
+    fn make_spd(rng: &mut TestRng, k: usize, m: usize, col_scale: &[f32]) -> Vec<f32> {
+        let mut x = vec![0f32; k * m];
+        for i in 0..k {
+            let s = col_scale[i];
+            for t in 0..m {
+                x[i * m + t] = rng.normal() * s;
+            }
+        }
+        let mut h = vec![0f32; k * k];
+        let inv_m = 1.0 / m as f64;
+        for i in 0..k {
+            for j in 0..=i {
+                let mut acc = 0f64;
+                for t in 0..m {
+                    acc += x[i * m + t] as f64 * x[j * m + t] as f64;
+                }
+                let v = (acc * inv_m) as f32;
+                h[i * k + j] = v;
+                h[j * k + i] = v;
+            }
+        }
+        h
+    }
+
     #[test]
     fn cholesky_matches() {
         let n = 300;
@@ -374,5 +645,228 @@ mod tests {
             }
         }
         assert!(err < 1e-2, "max err {err}");
+    }
+
+    /// Verify the exact LDLQ identity: e H_damped e^T = sum_i u[i,i]^2 * (e_i + sum_{j<i} e_j u[j,i])^2.
+    #[test]
+    fn ldlq_weight_identity() {
+        let mut rng = TestRng(42);
+        let k = 64;
+        let col_scale: Vec<f32> = (0..k)
+            .map(|i| match i {
+                5 => 10.0,
+                20 => 0.1,
+                40 => 5.0,
+                _ => 1.0,
+            })
+            .collect();
+        let h = make_spd(&mut rng, k, 256, &col_scale);
+        let damp = 0.01f32;
+        let mean_diag: f64 = (0..k).map(|i| h[i * k + i] as f64).sum::<f64>() / k as f64;
+        let add = (damp as f64 * mean_diag) as f32;
+        let mut h_damped = h.clone();
+        for i in 0..k {
+            h_damped[i * k + i] += add;
+        }
+        let (u, _dead) = feedback(h, k, damp).unwrap();
+
+        let e: Vec<f32> = (0..k).map(|_| rng.normal()).collect();
+        let mut lhs = 0f64;
+        for i in 0..k {
+            for j in 0..k {
+                lhs += e[i] as f64 * h_damped[i * k + j] as f64 * e[j] as f64;
+            }
+        }
+        let mut rhs_pos = 0f64;
+        let mut rhs_inv = 0f64;
+        for i in 0..k {
+            let mut f = e[i] as f64;
+            for j in 0..i {
+                f += e[j] as f64 * u[j * k + i] as f64;
+            }
+            let d = u[i * k + i] as f64;
+            rhs_pos += (d * d) * f * f;
+            rhs_inv += (1.0 / (d * d)) * f * f;
+        }
+        let rel = (lhs - rhs_pos).abs() / lhs;
+        assert!(rel < 1e-4, "LDLQ identity mismatch: lhs={lhs:.6e} rhs={rhs_pos:.6e} rel={rel:.3e}");
+        assert!((lhs - rhs_inv).abs() / lhs > 0.5, "1/u_ii^2 should not match lhs");
+    }
+
+    #[test]
+    fn h_scale_improves_weighted_error() {
+        let (rows, k, gs) = (64, 256, 128);
+        let seeds = [1u64, 2, 3, 4, 5];
+
+        for &bits in &[2u32, 3u32] {
+            let cb = model::wq_codebook(bits, false);
+
+            // (a) Random correlated H + random Gaussian W
+            let (mut sum_old, mut sum_new) = (0f64, 0f64);
+            for &seed in &seeds {
+                let mut rng = TestRng(seed * 1000 + bits as u64);
+                let col_scale = vec![1.0f32; k];
+                let h = make_spd(&mut rng, k, 512, &col_scale);
+                let w: Vec<f32> = (0..rows * k).map(|_| rng.normal()).collect();
+                let (u, dead) = feedback(h.clone(), k, 0.01).unwrap();
+                let q_old = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, false);
+                let q_new = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, true);
+                let e_old = weighted_error(&w, &q_old, &cb, &h);
+                let e_new = weighted_error(&w, &q_new, &cb, &h);
+                sum_old += e_old;
+                sum_new += e_new;
+                eprintln!("[random] bits={bits} seed={seed}: old={e_old:.6e} new={e_new:.6e} ratio={:.4}", e_new / e_old);
+            }
+            eprintln!("[random] bits={bits} MEAN: old={:.6e} new={:.6e} ratio={:.4}", sum_old / seeds.len() as f64, sum_new / seeds.len() as f64, sum_new / sum_old);
+            assert!(sum_new <= sum_old, "random bits={bits} mean: new {sum_new:.6e} > old {sum_old:.6e}");
+
+            // (b) Correlated H with outlier columns (both high-H and low-H) + W with outlier columns + dead col
+            let (mut sum_old, mut sum_new) = (0f64, 0f64);
+            for &seed in &seeds {
+                let mut rng = TestRng(seed * 2000 + bits as u64);
+                let mut col_scale = vec![1.0f32; k];
+                for &idx in &[3usize, 17, 130, 200] {
+                    col_scale[idx] = 8.0; // high-importance outlier input
+                }
+                for &idx in &[10usize, 50, 150, 220] {
+                    col_scale[idx] = 0.05; // low-importance input
+                }
+                let mut h = make_spd(&mut rng, k, 512, &col_scale);
+                // Force one dead column
+                let dead_col = 77;
+                for i in 0..k {
+                    h[dead_col * k + i] = 0.0;
+                    h[i * k + dead_col] = 0.0;
+                }
+                let mut w: Vec<f32> = (0..rows * k).map(|_| rng.normal()).collect();
+                for r in 0..rows {
+                    // Big weights on low-H columns (should be clipped rather than blowing up scale)
+                    for &idx in &[10usize, 50, 150, 220] {
+                        w[r * k + idx] = if (r + idx) % 2 == 0 { 12.0 } else { -12.0 };
+                    }
+                    // Outlier weights on high-H columns (should be preserved accurately)
+                    for &idx in &[3usize, 17, 130, 200] {
+                        w[r * k + idx] *= 4.0;
+                    }
+                }
+                let (u, dead) = feedback(h.clone(), k, 0.01).unwrap();
+                assert!(dead[dead_col]);
+                let q_old = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, false);
+                let q_new = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, true);
+                let e_old = weighted_error(&w, &q_old, &cb, &h);
+                let e_new = weighted_error(&w, &q_new, &cb, &h);
+                sum_old += e_old;
+                sum_new += e_new;
+                eprintln!("[outlier] bits={bits} seed={seed}: old={e_old:.6e} new={e_new:.6e} ratio={:.4}", e_new / e_old);
+                assert!(e_new <= e_old, "outlier bits={bits} seed={seed}: new {e_new:.6e} > old {e_old:.6e}");
+            }
+            eprintln!("[outlier] bits={bits} MEAN: old={:.6e} new={:.6e} ratio={:.4}", sum_old / seeds.len() as f64, sum_new / seeds.len() as f64, sum_new / sum_old);
+        }
+    }
+
+    #[test]
+    fn h_scale_near_dense_grid() {
+        let mut rng = TestRng(99);
+        let gs = 128;
+        for &uniform in &[false, true] {
+            for &bits in &[2u32, 3u32] {
+                let cb = model::wq_codebook(bits, uniform);
+                let cmax = cb.iter().fold(0f32, |a, &b| a.max(b.abs()));
+                let mut mid = [0f32; 7];
+                let nm = cb.len() - 1;
+                for i in 0..nm {
+                    mid[i] = 0.5 * (cb[i] + cb[i + 1]);
+                }
+                let mid = &mid[..nm];
+
+                for case in 0..3 {
+                    let mut x: Vec<f32> = (0..gs).map(|_| rng.normal()).collect();
+                    let mut wt: Vec<f32> = (0..gs).map(|_| 0.2 + 0.8 * rng.uniform()).collect();
+                    if case == 1 {
+                        // Extreme low-weight outlier (far below 0.25 * am / cmax)
+                        x[7] = 40.0;
+                        wt[7] = 1e-5;
+                    } else if case == 2 {
+                        // High-weight outlier
+                        x[12] = 6.0;
+                        wt[12] = 1.0;
+                        for (j, v) in wt.iter_mut().enumerate() {
+                            if j != 12 {
+                                *v = 0.01;
+                            }
+                        }
+                    }
+                    let am = x.iter().fold(0f32, |a, &b| a.max(b.abs()));
+                    let mut dense_best = f32::MAX;
+                    for c in 0..500 {
+                        let r = 0.01 + 0.99 * (c as f32 / 499.0);
+                        let sh = model::f32_to_f16(am / cmax * r);
+                        let sf = super::super::gguf::f16_to_f32(sh);
+                        if sf > 0.0 {
+                            let e = weighted_mse_at(&x, &wt, &cb, mid, sf);
+                            if e < dense_best {
+                                dense_best = e;
+                            }
+                        }
+                    }
+                    let (_sh, h_err) = best_scale_h(&x, &wt, &cb, cmax);
+                    assert!(
+                        h_err <= dense_best * 1.02 + 1e-6,
+                        "uniform={uniform} bits={bits} case={case}: h_err={h_err:.6e} dense_best={dense_best:.6e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn h_scale_extreme_h_magnitude() {
+        let mut rng = TestRng(7);
+        let (rows, k, gs) = (16, 128, 128);
+        let col_scale = vec![1.0f32; k];
+        let h_base = make_spd(&mut rng, k, 256, &col_scale);
+        let w: Vec<f32> = (0..rows * k).map(|_| rng.normal()).collect();
+        let cb = model::wq_codebook(2, false);
+        let (u_base, d_base) = feedback(h_base.clone(), k, 0.01).unwrap();
+        let q_base = quantize_with(w.clone(), rows, k, &u_base, &d_base, 2, gs, &cb, true);
+
+        for &scale in &[1e-20f32, 1e20f32] {
+            let h_s: Vec<f32> = h_base.iter().map(|&v| v * scale).collect();
+            let (u_s, d_s) = feedback(h_s, k, 0.01).unwrap();
+            let q_s = quantize_with(w.clone(), rows, k, &u_s, &d_s, 2, gs, &cb, true);
+            assert_eq!(q_s.scales, q_base.scales, "scale invariant at H*{scale:e}");
+            assert_eq!(q_s.codes, q_base.codes, "codes invariant at H*{scale:e}");
+        }
+    }
+
+    #[test]
+    fn h_scale_bench_4096() {
+        let (rows, k, gs) = (4096, 4096, 128);
+        let mut rng = TestRng(31415);
+        let w: Vec<f32> = (0..rows * k).map(|_| rng.normal() * 0.02).collect();
+        // Synthetic upper-triangular feedback matrix U (unit-ish diagonal with decay/variation)
+        let mut u = vec![0f32; k * k];
+        for i in 0..k {
+            u[i * k + i] = if i % 64 == 0 { 3.0 } else { 0.5 + rng.uniform() };
+            for j in i + 1..k {
+                u[i * k + j] = (rng.uniform() - 0.5) * 0.01;
+            }
+        }
+        let dead = vec![false; k];
+        for &bits in &[2u32, 3u32] {
+            let cb = model::wq_codebook(bits, false);
+            let t0 = std::time::Instant::now();
+            let q_old = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, false);
+            let dt_old = t0.elapsed().as_secs_f64();
+            let t1 = std::time::Instant::now();
+            let q_new = quantize_with(w.clone(), rows, k, &u, &dead, bits, gs, &cb, true);
+            let dt_new = t1.elapsed().as_secs_f64();
+            std::hint::black_box((q_old.scales.len(), q_new.scales.len()));
+            eprintln!(
+                "[bench 4096x4096 gs={gs}] bits={bits}: old={dt_old:.3} s, new={dt_new:.3} s, diff={:+.3} s ({:+.1}%)",
+                dt_new - dt_old,
+                (dt_new - dt_old) / dt_old * 100.0
+            );
+        }
     }
 }

@@ -30,7 +30,7 @@ fn optn<T: std::str::FromStr>(args: &[String], k: &str, d: T) -> T {
 }
 /// positional arguments (not options or their values)
 /// Options without a value (every other `--name` takes the next argument).
-const SWITCHES: [&str; 2] = ["--profile", "--exact"];
+const SWITCHES: [&str; 3] = ["--profile", "--exact", "--no-norms"];
 
 fn positional(args: &[String]) -> Vec<String> {
     let mut v = Vec::new();
@@ -310,6 +310,37 @@ fn run() -> Result<(), String> {
                 layers: optn(&args, "--layers", 1000),
             };
             q.run(wp, &text, op, &o)
+        }
+        "qft-kl-check" => {
+            // gradient check of the end-to-end KL (use --exact for 3xTF32 GEMMs)
+            let usage = "usage: fpt-train qft-kl-check <q4_0 gguf> <in.fptq> <text> [--ctx 256] [--teacher-k 64] [--layers 0,31] [--steps 1e-3,1e-4]";
+            let (gp, wp, tp) = (pos.first().ok_or(usage)?, pos.get(1).ok_or(usage)?, pos.get(2).ok_or(usage)?);
+            let dev = Dev::new()?;
+            let q = fpt::train::qft::Qft::open(dev, gp, wp)?;
+            let text = std::fs::read_to_string(tp).map_err(|e| format!("{tp}: {e}"))?;
+            let ls: Vec<usize> = opt(&args, "--layers").unwrap_or("0,31").split(',').map(|v| v.parse().map_err(|_| format!("bad --layers {v}"))).collect::<Result<_, String>>()?;
+            let rel: Vec<f64> = opt(&args, "--steps").unwrap_or("1e-3").split(',').map(|v| v.parse().map_err(|_| format!("bad --steps {v}"))).collect::<Result<_, String>>()?;
+            q.check_kl(gp, &text, optn(&args, "--ctx", 256), optn(&args, "--teacher-k", 64), &ls, &rel)
+        }
+        "qft-kl" => {
+            let usage = "usage: fpt-train qft-kl <q4_0 gguf> <in.fptq> <text> <out.fptq> [--windows 32] [--epochs 2] [--lr 1e-3] [--no-norms] [--teacher-k 64] [--val-skip 60] [--val-windows 4] [--eval-every 16] [--chunk 256]";
+            let (gp, wp, tp, op) = (pos.first().ok_or(usage)?, pos.get(1).ok_or(usage)?, pos.get(2).ok_or(usage)?, pos.get(3).ok_or(usage)?);
+            let dev = Dev::new()?;
+            let q = fpt::train::qft::Qft::open(dev, gp, wp)?;
+            let text = std::fs::read_to_string(tp).map_err(|e| format!("{tp}: {e}"))?;
+            let o = fpt::train::qft::QftKlOpts {
+                windows: optn(&args, "--windows", 32),
+                ctx: optn(&args, "--ctx", 2048),
+                epochs: optn(&args, "--epochs", 2),
+                lr: optn(&args, "--lr", 1e-3),
+                norms: !args.iter().any(|a| a == "--no-norms"),
+                k: optn(&args, "--teacher-k", 64),
+                val_skip: optn(&args, "--val-skip", 60),
+                val_windows: optn(&args, "--val-windows", 4),
+                eval_every: optn(&args, "--eval-every", 16).max(1),
+                chunk: optn(&args, "--chunk", 256).max(1),
+            };
+            q.run_kl(gp, wp, &text, op, &o)
         }
         "lora-gen" => {
             let dev = Dev::new()?;

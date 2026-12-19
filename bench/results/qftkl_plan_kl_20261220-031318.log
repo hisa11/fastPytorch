@@ -1,0 +1,5 @@
+teacher: top 64 of the Q4_0 model on 36 windows (81.6 s), mean mass outside 0.0217
+student loaded (116.2 s, device 5.27 GB)
+[ 149.0 s] step 0: validation kl 0.10399  (device peak 6.45 GB)
+[ 748.0 s] step 16 (epoch 1): train kl 0.05778, validation kl 0.10764  (device peak 6.67 GB)
+[1351.4 s] step 32 (epoch 1): train kl 0.05949, validation kl 0.10419  (device peak 6.67 GB)

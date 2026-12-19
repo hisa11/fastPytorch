@@ -4,25 +4,22 @@
 //! reuses the typedefs and helpers defined there (`u64`, `i64`, `FI`, `warp_sum`,
 //! `mma_tf32`, `tf32`, `GEMM3X`).
 //!
-//! - When `GEMM3X == 0` (default): bf16 tensor cores (`m16n8k16`) with fp32
+//! - When `dev.gemm_is_bf16()` is true: bf16 tensor cores (`m16n8k16`) with fp32
 //!   accumulation, register-direct P / dS handoff between MMAs, and log2-base
 //!   online softmax (`ex2.approx.ftz.f32`).  Q, K, V, O, dO, dQ, dK, dV stay fp32
 //!   in DRAM; only the shared-memory tiles and MMA operands are bf16.
-//! - When `GEMM3X == 1` (`FPT_GEMM_EXACT`): 3xTF32 tensor cores with fp32 shared
-//!   memory and natural `expf` / `logf` for ~fp32 gradient accuracy.
+//! - When `dev.gemm_is_bf16()` is false (TF32 or `FPT_GEMM_EXACT`): 3xTF32 tensor
+//!   cores with fp32 shared memory and natural `expf` / `logf` for ~fp32 accuracy.
+//!   Both kernel sets are always compiled so precision can switch at runtime.
+//!   (Do not toggle `set_gemm_bf16` between a `forward` and its matching `backward`,
+//!   since `lse` is log2-base for bf16 and natural-log for 3xTF32.)
 //! - Backward uses separate dQ and dK/dV kernels; the dK/dV kernel loops over
 //!   each KV head's `g = h / hkv` query heads in registers, so dK/dV are
 //!   deterministic with zero atomics and no extra reduction buffer.
 
 use super::dev::{A, Buf, Dev};
-use std::sync::OnceLock;
 
 type R<T> = Result<T, String>;
-
-fn exact_mode() -> bool {
-    static EXACT: OnceLock<bool> = OnceLock::new();
-    *EXACT.get_or_init(|| std::env::var_os("FPT_GEMM_EXACT").is_some())
-}
 
 /// Forward pass: `o = attn(q, k, v)`, plus per-row `lse` (`b * h * s` f32) when `save_lse`.
 pub fn forward(
@@ -40,7 +37,7 @@ pub fn forward(
     let o = dev.alloc(b * s * h * hd)?;
     let lse = if save_lse { Some(dev.alloc(b * h * s)?) } else { None };
     let lse_p = lse.as_ref().map_or(0, |x| x.ptr);
-    let exact = exact_mode();
+    let exact = !dev.gemm_is_bf16();
     let (name, bm, block) = match (exact, hd) {
         (true, 16) => ("k_flash_fwd_x16", 16, 32),
         (true, 32) => ("k_flash_fwd_x32", 16, 32),
@@ -54,7 +51,7 @@ pub fn forward(
     };
     let grid = (s.div_ceil(bm) as u32, h as u32, b as u32);
     let g = h / hkv;
-    dev.launch(
+    dev.launch_l(
         name,
         grid,
         block,
@@ -69,6 +66,7 @@ pub fn forward(
             A::I(hkv as i32),
             A::I(g as i32),
         ],
+        Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
     )?;
     Ok((o, lse))
 }
@@ -101,13 +99,14 @@ pub fn backward(
     // D = rowsum(dO * O), layout (b * h * s)
     let d_buf = dev.alloc(b * h * s)?;
     let rows = b * h * s;
-    dev.launch(
+    dev.launch_l(
         "k_flash_bwd_prep",
         (rows.div_ceil(8) as u32, 1, 1),
         256,
         &[A::P(o), A::P(dout), A::P(d_buf.ptr), A::I(s as i32), A::I(h as i32), A::I(hd as i32), A::L(rows as i64)],
+        Some(|| format!("k_flash_bwd_prep b{b} s{s} h{h} hkv{hkv}")),
     )?;
-    let exact = exact_mode();
+    let exact = !dev.gemm_is_bf16();
     if let Some((pq, acc_q)) = dq {
         let (name, bm, block) = match (exact, hd) {
             (true, 16) => ("k_flash_bwd_dq_x16", 16, 32),
@@ -121,7 +120,7 @@ pub fn backward(
             _ => return Err(format!("flash attention: unsupported hd={hd}")),
         };
         let grid = (s.div_ceil(bm) as u32, h as u32, b as u32);
-        dev.launch(
+        dev.launch_l(
             name,
             grid,
             block,
@@ -139,6 +138,7 @@ pub fn backward(
                 A::I(g as i32),
                 A::I(acc_q as i32),
             ],
+            Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
         )?;
     }
     if dk.is_some() || dv.is_some() {
@@ -158,7 +158,7 @@ pub fn backward(
             _ => return Err(format!("flash attention: unsupported hd={hd}")),
         };
         let grid = (s.div_ceil(bn) as u32, hkv as u32, b as u32);
-        dev.launch(
+        dev.launch_l(
             name,
             grid,
             block,
@@ -180,6 +180,7 @@ pub fn backward(
                 A::I(do_k),
                 A::I(do_v),
             ],
+            Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
         )?;
     }
     Ok(())
@@ -215,8 +216,7 @@ k_flash_bwd_prep(const float* __restrict__ O, const float* __restrict__ dO, floa
   if (lane == 0) D[row] = sum;
 }
 
-// ================================================================ bf16 path (GEMM3X == 0)
-#if !GEMM3X
+// ================================================================ bf16 path (compiled always)
 
 FI unsigned fa_pack_bf16(float lo, float hi) {
   unsigned r;
@@ -895,8 +895,7 @@ FA_DKV_ENTRY(32, 64, 64, 128)
 FA_DKV_ENTRY(64, 32, 64, 128)
 FA_DKV_ENTRY(128, 32, 32, 64)
 
-// ================================================================ 3xTF32 path (GEMM3X == 1)
-#else
+// ================================================================ 3xTF32 path (compiled always)
 
 FI void fa_mma_3xtf32(float (&c)[4], const float (&af)[4], const float (&bf)[2]) {
   unsigned a[4], b[2], al[4], bl[2];
@@ -1336,6 +1335,4 @@ FA_EXACT_ENTRY(16)
 FA_EXACT_ENTRY(32)
 FA_EXACT_ENTRY(64)
 FA_EXACT_ENTRY(128)
-
-#endif
 "#;

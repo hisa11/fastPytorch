@@ -43,17 +43,18 @@ typedef unsigned long long u64;
 #define ST_TOKS ((int*)(ST + 64))
 #define ST_BEST ((u64*)(ST + 320))
 #define ST_AMAX ((unsigned*)(ST + 832))
-#define ST_CNT ((unsigned*)(ST + 1088))
+// split-attention counters: one per (row or slot, kv head), up to 512
+#define ST_CNT ((unsigned*)(ST + 2048))
 // [5] cache slot of the single-sequence path (prompt processing, plain decoding)
 #define ST_SLOT ST_I(5)
 // tokens left in the prompt (the last, partial prefill chunk takes all of them)
 #define PROMPT_LEFT (ST_I(2) - ST_I(0))
 // batched decoding (one token per slot per step; row m of a step = slot m): per slot
-// position of its next input token, that token, active flag, tokens emitted
-#define BS_POS ((int*)(ST + 1600))
-#define BS_TOK ((int*)(ST + 1664))
-#define BS_ACT ((int*)(ST + 1728))
-#define BS_N ((int*)(ST + 1792))
+// (up to 64) position of its next input token, that token, active flag, tokens emitted
+#define BS_POS ((int*)(ST + 4096))
+#define BS_TOK ((int*)(ST + 4352))
+#define BS_ACT ((int*)(ST + 4608))
+#define BS_N ((int*)(ST + 4864))
 
 // 16-byte streaming load of weights: read-only path, do not allocate in L1 (L1 is kept
 // for the activation vectors that every warp of the block re-reads).
@@ -617,11 +618,11 @@ FI void split_merge(const float* part, int nsplit, int qrow, int h, float* sww) 
   const int lane = threadIdx.x & 31;
   for (int m = 0; m < M; ++m) {
     float mxl = -1e30f;
-    for (int ss = lane; ss < nsplit; ss += 32) mxl = fmaxf(mxl, ldcg_f(part + (((u64)ss * MMAX + qrow + m) * NH + h) * (HD + 2)));
+    for (int ss = lane; ss < nsplit; ss += 32) mxl = fmaxf(mxl, ldcg_f(part + (((u64)ss * PROWS + qrow + m) * NH + h) * (HD + 2)));
     const float MX = warp_max(mxl);
     float ll = 0.f;
     for (int ss = lane; ss < nsplit; ss += 32) {
-      const float* pp = part + (((u64)ss * MMAX + qrow + m) * NH + h) * (HD + 2);
+      const float* pp = part + (((u64)ss * PROWS + qrow + m) * NH + h) * (HD + 2);
       const float w = exp2f(ldcg_f(pp) - MX);
       sww[ss] = w;
       ll = fmaf(w, ldcg_f(pp + 1), ll);
@@ -633,7 +634,7 @@ FI void split_merge(const float* part, int nsplit, int qrow, int h, float* sww) 
     for (int j = 0; j < DPL; ++j) o[j] = 0.f;
 #pragma unroll 8
     for (int ss = 0; ss < nsplit; ++ss) {
-      const float* pp = part + (((u64)ss * MMAX + qrow + m) * NH + h) * (HD + 2) + 2 + lane * DPL;
+      const float* pp = part + (((u64)ss * PROWS + qrow + m) * NH + h) * (HD + 2) + 2 + lane * DPL;
       const float w = sww[ss];
 #pragma unroll
       for (int j = 0; j < DPL; ++j) o[j] = fmaf(w, ldcg_f(pp + j), o[j]);
@@ -850,7 +851,7 @@ FI void attn_core(int layer, const int kvh, const int sblk, const int qrow, cons
       const int s = s0 + (t * TL) / chunk;
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        float* pp = part + (((u64)s * MMAX + qrow + m) * NH + h) * (HD + 2);
+        float* pp = part + (((u64)s * PROWS + qrow + m) * NH + h) * (HD + 2);
         if (lane == 0) {
           pp[0] = mx[m];
           pp[1] = l[m];
@@ -1177,7 +1178,7 @@ FI void attnp_core(int layer, const int kvh, const int sblk, const int qrow, con
 #pragma unroll
           for (int q = 0; q < WG; ++q) v = fmaf(exp2f(so[q * NGW + ngi][cl][0] - MX), so[q * NGW + ngi][cl][d], v);
         }
-        part[(((u64)sidx * MMAX + qrow + col / G) * NH + kvh * G + col % G) * (HD + 2) + d] = v;
+        part[(((u64)sidx * PROWS + qrow + col / G) * NH + kvh * G + col % G) * (HD + 2) + d] = v;
       }
       __syncthreads();
       reset();
@@ -1376,7 +1377,20 @@ FI void lmr_body() {
 // ---------------------------------------------------------------------------------
 #define PF_STAGES 4
 #define PF_TS 65
+// int8 GEMM pipeline: I8_KS k blocks per stage, I8_STAGES stages (measured on the
+// 4060 Laptop, 8B, 256-token chunks: (4, 2) 3020 tok/s > (2, 4) 2779 > (2, 3) 2715 >
+// (1, 4) 2592; the tensor cores are not the limit, barriers and load latency are)
+#ifndef I8_KS
+#define I8_KS 4
+#endif
+#ifndef I8_STAGES
+#define I8_STAGES 2
+#endif
+#if PF_I8 && I8_STAGES * I8_KS * 4608 > 128 * PF_TS * 4
+#define PF_SMEM (I8_STAGES * I8_KS * 4608)
+#else
 #define PF_SMEM (128 * PF_TS * 4)
+#endif
 template <int K, int WB = 0>
 FI void w4_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const h16* __restrict__ xh, int ntok, u8* sm);
 // w4_gemm for matrix i of a layer (bit width dispatch as w4_mma_l)
@@ -1487,6 +1501,224 @@ FI void w4_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const h16*
   __syncthreads();
 }
 
+#if PF_I8
+// ---------------------------------------------------------------------------------
+// int8 prefill GEMM (PF_I8): activations quantised to int8 per token and group of
+// 32 XG inputs (k_q8: XQB bytes, XQS scales), weights as int8 levels (Q4_0: q - 8;
+// codebooks: WCB*_I8 levels times WCB*_S), mma.m16n8k32.s8 summed in int32 over a
+// weight scale group and then converted with weight scale x activation scale.  The
+// 32 inputs of a k block keep the fp16 layout's permutation (xp), so lane t's 8
+// bytes are the s8 fragments' k slots 4t..4t+3 and 16+4t..16+4t+3, and the codes of
+// w4_gemm's fp16 fragments become the s8 A fragments without being moved: rows g of
+// a fragment word are the nibbles that went to its fp16 registers 0 and 2, rows g+8
+// those of registers 1 and 3.
+// ---------------------------------------------------------------------------------
+FI void mma_s8(int (&c)[4], const u32 (&a)[4], u32 b0, u32 b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// Q4_0 fragment word (deq8's nibble order) -> int8 (q - 8) of row g and of row g + 8:
+// bytes (0, 2, 1, 3) put the nibbles in k order; t = q ^ 8 sign-extended from 4 bits
+FI void q4_s8(u32 w, u32& lo, u32& hi) {
+  const u32 p = __byte_perm(w, 0, 0x3120);
+  const u32 tl = (p & 0x0F0F0F0Fu) ^ 0x08080808u, th = ((p >> 4) & 0x0F0F0F0Fu) ^ 0x08080808u;
+  lo = (tl & 0x08080808u) * 0x1Eu + tl;
+  hi = (th & 0x08080808u) * 0x1Eu + th;
+}
+#if WQ
+// codebook codes of a fragment word (cb_h2's order: nibbles 0, 1, 4, 5 -> row g,
+// 2, 3, 6, 7 -> row g + 8) -> int8 levels
+template <int BITS>
+FI void cb_s8(u32 xs, u32& lo, u32& hi) {
+  const u32 sg = __byte_perm(xs, 0, 0x0020), sh = __byte_perm(xs, 0, 0x0031);
+  if constexpr (BITS == 3) {
+    lo = __byte_perm(WCB3_I8L, WCB3_I8H, sg);
+    hi = __byte_perm(WCB3_I8L, WCB3_I8H, sh);
+  } else {
+    lo = __byte_perm(WCB2_I8, 0u, sg);
+    hi = __byte_perm(WCB2_I8, 0u, sh);
+  }
+}
+#endif
+// I8_KS k blocks per pipeline stage (fewer barriers per mma), I8_STAGES stages
+template <int K, int WB>
+FI void w8_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* __restrict__ xq, int ntok, u8* sm) {
+  constexpr int NB = K / 32, SG = WB ? WSG : 1, RGB = WB ? WB * 128 : 512, NW16 = 4 * RGB / 16;
+  constexpr int KS = I8_KS, SB = KS * 4608, NC = NW16 + 16 + 128 + 16;
+  static_assert(I8_STAGES * SB <= PF_SMEM && NB % KS == 0 && (XG % SG == 0 || SG % XG == 0), "smem / groups");
+  // stage st, sub-block j: weights, weight scales, int8 activations, activation scales
+#define W8_WS(st, j) (sm + (st) * SB + (j) * 2048)
+#define W8_SS(st, j) (sm + (st) * SB + KS * 2048 + (j) * 256)
+#define W8_XS(st, j) (sm + (st) * SB + KS * 2304 + (j) * 2048)
+#define W8_XD(st, j) (sm + (st) * SB + KS * 4352 + (j) * 256)
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int wr = warp & 3, wt = warp >> 2, rb = blockIdx.y, t0 = blockIdx.x * 64;
+  auto load = [&](int st, int kb0) {
+    for (int cc = tid; cc < KS * NC; cc += 256) {
+      const int j = cc / NC, c = cc - j * NC, kb = kb0 + j;
+      if (c < NW16) {
+        const int i = c / (RGB / 16), jj = c % (RGB / 16);
+        cp_async16(W8_WS(st, j) + i * RGB + jj * 16, wq + ((u64)(rb * 4 + i) * NB + kb) * RGB + jj * 16, true);
+      } else if (c < NW16 + 16) {
+        const int i = (c - NW16) >> 2, jj = (c - NW16) & 3;
+        cp_async16(W8_SS(st, j) + i * 64 + jj * 16, ws + ((u64)(rb * 4 + i) * (NB / SG) + kb / SG) * 64 + jj * 16, true);
+      } else if (c < NW16 + 144) {
+        const int tok = (c - NW16 - 16) >> 1, jj = (c - NW16 - 16) & 1;
+        const bool v = t0 + tok < ntok;
+        cp_async16(W8_XS(st, j) + tok * 32 + jj * 16, xq + (u64)(v ? t0 + tok : 0) * K + kb * 32 + jj * 16, v);
+      } else {
+        // the activation scales of the 64 tokens (rows past ntok: whatever the
+        // buffer holds; their columns are not stored)
+        const int jj = c - NW16 - 144;
+        cp_async16(W8_XD(st, j) + jj * 16, (const float*)XQS + (u64)(kb / XG) * PF + t0 + jj * 4, true);
+      }
+    }
+  };
+#pragma unroll
+  for (int st = 0; st < I8_STAGES - 1; ++st) {
+    if (st * KS < NB) load(st, st * KS);
+    cp_commit();
+  }
+  float acc[2][4][4];
+  int ci[2][4][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.f, ci[mt][nt][i] = 0;
+#if WQ
+  const float cbs = WB == 3 ? WCB3_S : WB == 2 ? WCB2_S : 1.f;
+#else
+  const float cbs = 1.f;
+#endif
+  for (int kb0 = 0; kb0 < NB; kb0 += KS) {
+    cp_wait<I8_STAGES - 2>();
+    __syncthreads();
+    {
+      const int nk = kb0 + (I8_STAGES - 1) * KS;
+      if (nk < NB) load((nk / KS) % I8_STAGES, nk);
+      cp_commit();
+    }
+    const int st = (kb0 / KS) % I8_STAGES;
+#pragma unroll
+    for (int j = 0; j < KS; ++j) {
+      const int kb = kb0 + j;
+      u32 a8[2][4];
+      if constexpr (WB == 0) {
+        const v4 q = *(const v4*)(W8_WS(st, j) + wr * 512 + lane * 16);
+        q4_s8(q.v[0], a8[0][0], a8[0][1]);
+        q4_s8(q.v[1], a8[0][2], a8[0][3]);
+        q4_s8(q.v[2], a8[1][0], a8[1][1]);
+        q4_s8(q.v[3], a8[1][2], a8[1][3]);
+      } else {
+#if WQ
+        u32 w[WB], xs[4];
+#pragma unroll
+        for (int bb = 0; bb < WB; ++bb) w[bb] = *(const u32*)(W8_WS(st, j) + wr * RGB + (bb * 32 + lane) * 4);
+        chunk_nibs<WB>(w, xs);
+        cb_s8<WB>(xs[0], a8[0][0], a8[0][1]);
+        cb_s8<WB>(xs[1], a8[0][2], a8[0][3]);
+        cb_s8<WB>(xs[2], a8[1][0], a8[1][1]);
+        cb_s8<WB>(xs[3], a8[1][2], a8[1][3]);
+#endif
+      }
+      uint2 b[4];
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) b[nt] = *(const uint2*)(W8_XS(st, j) + (wt * 32 + nt * 8 + g) * 32 + t * 8);
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          mma_s8(ci[mt][nt], a8[mt], b[nt].x, b[nt].y);
+        }
+      if ((kb + 1) % SG == 0 || (kb + 1) % XG == 0) {
+        // end of a weight or activation scale group: to f32
+        const uint2 sc = *(const uint2*)(W8_SS(st, j) + wr * 64 + g * 8);
+        float2 dx[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) dx[nt] = *(const float2*)(W8_XD(st, j) + (wt * 32 + nt * 8 + 2 * t) * 4);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          const u32 sx = mt ? sc.y : sc.x;
+          const float dg = lo_f(sx) * cbs, dg8 = hi_f(sx) * cbs;
+#pragma unroll
+          for (int nt = 0; nt < 4; ++nt) {
+            acc[mt][nt][0] = fmaf((float)ci[mt][nt][0], dg * dx[nt].x, acc[mt][nt][0]);
+            acc[mt][nt][1] = fmaf((float)ci[mt][nt][1], dg * dx[nt].y, acc[mt][nt][1]);
+            acc[mt][nt][2] = fmaf((float)ci[mt][nt][2], dg8 * dx[nt].x, acc[mt][nt][2]);
+            acc[mt][nt][3] = fmaf((float)ci[mt][nt][3], dg8 * dx[nt].y, acc[mt][nt][3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ci[mt][nt][i] = 0;
+          }
+        }
+      }
+    }
+  }
+#undef W8_WS
+#undef W8_SS
+#undef W8_XS
+#undef W8_XD
+  cp_wait<0>();
+  __syncthreads();
+  float* tile = (float*)sm;
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int row = wr * 32 + mt * 16 + g + ((i & 2) ? 8 : 0), tok = wt * 32 + nt * 8 + 2 * t + (i & 1);
+        tile[row * PF_TS + tok] = acc[mt][nt][i];
+      }
+  __syncthreads();
+}
+template <int K, int SET>
+FI void w8_gemm_l(const u8* __restrict__ wq, const u8* __restrict__ ws, int b, const u8* __restrict__ xq, int ntok, u8* sm) {
+  constexpr int L = WLast<SET>::v;
+  if constexpr ((SET & 8) != 0 && L != 3) {
+    if (b == 3) return w8_gemm<K, 3>(wq, ws, xq, ntok, sm);
+  }
+  if constexpr ((SET & 4) != 0 && L != 2) {
+    if (b == 2) return w8_gemm<K, 2>(wq, ws, xq, ntok, sm);
+  }
+  w8_gemm<K, L>(wq, ws, xq, ntok, sm);
+}
+#define W8_GEMM(K, layer, i, nt, sm) w8_gemm_l<K, WSET##i>(WQS(layer, i), WSD(layer, i), WBITS(layer, i), (const u8*)XQB, nt, sm)
+// Quantise the first nt rows of an fp16 activation buffer (K inputs in the permuted
+// layout) to int8, one scale per token and group of 32 XG inputs: XQB [token][K] in
+// the same order, XQS [group][PF] (a group of zeros gets scale 0).  A warp per group,
+// lane l taking elements l, l + 32, ... (coalesced); groups of more than 8 k blocks
+// read the inputs twice instead of keeping them in registers.
+template <int K>
+FI void q8_rows(const h16* __restrict__ src, int nt) {
+  constexpr int GS = 32 * XG, NG = K / GS, R = XG <= 8 ? XG : 1;
+  const int m = blockIdx.x;
+  if (m >= nt) return;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  for (int gi = warp; gi < NG; gi += 8) {
+    const h16* p = src + (u64)m * K + gi * GS + lane;
+    float v[R], amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < XG; ++i) {
+      const float x = h2f(p[i * 32]);
+      if constexpr (R == XG) v[i] = x;
+      amax = fmaxf(amax, fabsf(x));
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, o));
+    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+    u8* q = (u8*)XQB + (u64)m * K + gi * GS + lane;
+#pragma unroll
+    for (int i = 0; i < XG; ++i) {
+      const float x = R == XG ? v[i < R ? i : 0] : h2f(p[i * 32]);
+      q[i * 32] = (u8)__float2int_rn(x * inv);
+    }
+    if (lane == 0) ((float*)XQS)[(u64)gi * PF + m] = amax / 127.f;
+  }
+}
+#endif
 // ---------------------------------------------------------------------------------
 // Prefill attention on tensor cores (flash attention over the KV cache).  Block =
 // one kv head x 16 chunk tokens; its G warps are the G query heads of the group, so
@@ -1850,15 +2082,85 @@ extern "C" __global__ void __launch_bounds__(256) k_lmr_m{m}() {{ lmr_body<{m}>(
 
 /// Batched-decoding entry points for B slots (the other kernels of the step are the
 /// plain M = B ones).
-pub fn batch_wrappers(b: usize) -> String {
-    format!(
+pub fn batch_wrappers(b: usize, mmax: usize) -> String {
+    let mut s = format!(
         r#"
 extern "C" __global__ void __launch_bounds__(256) k_bembed_m{b}() {{ embed_body<{b}, true>(); }}
-extern "C" __global__ void __launch_bounds__(256) k_bqkv_m{b}(int layer) {{ qkv_body<{b}, true>(layer); }}
 extern "C" __global__ void __launch_bounds__(G * 32) k_battn_m{b}(int layer) {{ battn_body<{b}>(layer); }}
 "#
-    )
+    );
+    // wide batches (more slots than MMAX) take the prefill GEMMs instead (WIDE_SRC)
+    if b <= mmax {
+        s += &format!("extern \"C\" __global__ void __launch_bounds__(256) k_bqkv_m{b}(int layer) {{ qkv_body<{b}, true>(layer); }}\n");
+    }
+    s
 }
+
+/// Wide batched decoding (more slots than MMAX, up to 64): the step's B rows (row m =
+/// slot m) go through the prefill GEMMs (64-token tiles; int8 with PF_I8) with the
+/// batched epilogues, and the two-stage output head's first stage is a prefill-style
+/// GEMM over the low-bit output layer.  Appended after PREFILL.
+pub const WIDE_SRC: &str = r#"
+extern "C" __global__ void __launch_bounds__(256) k_wqkv(int layer, int b) {
+  __shared__ __align__(16) u8 sm[PF_SMEM];
+  const int t0 = blockIdx.x * 64;
+  if (t0 >= b) return;
+  PGEMM(D, layer, 0, (const h16*)XH, b, sm);
+  epi_qkv((const float*)sm, 128, PF_TS, min(64, b - t0), blockIdx.y * 128, t0, layer, true);
+}
+extern "C" __global__ void __launch_bounds__(256) k_wwo(int layer, int b) {
+  __shared__ __align__(16) u8 sm[PF_SMEM];
+  const int t0 = blockIdx.x * 64;
+  if (t0 >= b) return;
+  PGEMM(NQ, layer, 1, (const h16*)AOH, b, sm);
+  epi_resid((const float*)sm, 128, PF_TS, min(64, b - t0), blockIdx.y * 128, t0);
+}
+extern "C" __global__ void __launch_bounds__(256) k_wgu(int layer, int b) {
+  __shared__ __align__(16) u8 sm[PF_SMEM];
+  const int t0 = blockIdx.x * 64;
+  if (t0 >= b) return;
+  PGEMM(D, layer, 2, (const h16*)XH, b, sm);
+  epi_swiglu((const float*)sm, 128, PF_TS, min(64, b - t0), blockIdx.y * 128, t0);
+}
+extern "C" __global__ void __launch_bounds__(256) k_wdn(int layer, int b) {
+  __shared__ __align__(16) u8 sm[PF_SMEM];
+  const int t0 = blockIdx.x * 64;
+  if (t0 >= b) return;
+  PGEMM(FFN, layer, 3, (const h16*)HBH, b, sm);
+  epi_resid((const float*)sm, 128, PF_TS, min(64, b - t0), blockIdx.y * 128, t0);
+}
+#if LM_MODE == 2
+// stage 1 of the two-stage head for b rows: approximate logits into LGA and their
+// per-row maximum (fp16 activations: the head is a small part of the step)
+extern "C" __global__ void __launch_bounds__(256) k_wlmq(int b) {
+  __shared__ __align__(16) u8 sm[PF_SMEM];
+  const int t0 = blockIdx.x * 64, r0 = blockIdx.y * 128;
+  if (t0 >= b) return;
+  w4_gemm<D, LM_WB>((const u8*)LM_QS, (const u8*)LM_SD, (const h16*)XH, b, sm);
+  const float* tile = (const float*)sm;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, tm = min(64, b - t0);
+  for (int mm = warp; mm < tm; mm += 8) {
+    u32 o = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int row = j * 32 + lane;
+      const float v = tile[row * PF_TS + mm];
+      ((float*)LGA)[(u64)(t0 + mm) * V + r0 + row] = v;
+      o = max(o, ord_f(v));
+    }
+#pragma unroll
+    for (int sh = 16; sh; sh >>= 1) o = max(o, __shfl_xor_sync(FULLMASK, o, sh));
+    if (lane == 0) atomicMax(ST_AMAX + t0 + mm, o);
+  }
+}
+// stage 2 (exact re-scoring of the candidates), grid.y = rows; idle slots skip it
+// (their result is dropped, and re-scoring reads host memory over PCIe)
+extern "C" __global__ void __launch_bounds__(256) k_wlmr() {
+  if (!BS_ACT[blockIdx.y]) return;
+  lmr_body<1>();
+}
+#endif
+"#;
 
 /// Batched decoding: slot bookkeeping.
 pub const BATCH_SRC: &str = r#"
@@ -1884,7 +2186,7 @@ extern "C" __global__ void k_bfinish(int B) {
     BS_POS[m] += 1;
   }
   __syncthreads();
-  if (m < MMAX) {
+  if (m < PROWS) {
     ST_BEST[m] = 0;
     ST_AMAX[m] = 0;
   }
@@ -1913,31 +2215,60 @@ extern "C" __global__ void __launch_bounds__(256) k_pqkv(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
+#if PF_I8
+  W8_GEMM(D, layer, 0, nt, sm);
+#else
   W4_GEMM(D, layer, 0, (const h16*)XH, nt, sm);
+#endif
   epi_qkv((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0, layer, false);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pwo(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
+#if PF_I8
+  W8_GEMM(NQ, layer, 1, nt, sm);
+#else
   W4_GEMM(NQ, layer, 1, (const h16*)AOH, nt, sm);
+#endif
   epi_resid((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pgu(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
+#if PF_I8
+  W8_GEMM(D, layer, 2, nt, sm);
+#else
   W4_GEMM(D, layer, 2, (const h16*)XH, nt, sm);
+#endif
   epi_swiglu((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pdn(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
+#if PF_I8
+  W8_GEMM(FFN, layer, 3, nt, sm);
+#else
   W4_GEMM(FFN, layer, 3, (const h16*)HBH, nt, sm);
+#endif
   epi_resid((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(G * 32) k_pattn(int layer, int dyn) { attn_pf_body(layer, pf_ntok(dyn)); }
+#if PF_I8
+// int8 activations of a prefill GEMM: which = 0 XH (D), 1 AOH (NQ), 2 HBH (FFN); the
+// first pf_ntok(dyn) rows (dyn >= 0) or the first -dyn rows (wide batched steps)
+extern "C" __global__ void __launch_bounds__(256) k_q8(int which, int dyn) {
+  const int nt = dyn < 0 ? -dyn : pf_ntok(dyn);
+  if (which == 0) q8_rows<D>((const h16*)XH, nt);
+  else if (which == 1) q8_rows<NQ>((const h16*)AOH, nt);
+  else q8_rows<FFN>((const h16*)HBH, nt);
+}
+#define PGEMM(K, layer, i, xh, nt, sm) W8_GEMM(K, layer, i, nt, sm)
+#else
+#define PGEMM(K, layer, i, xh, nt, sm) W4_GEMM(K, layer, i, xh, nt, sm)
+#endif
 "#;
 
 /// Rotated quantised KV cache (KVROT, with KV8): every head vector of q, k and v is

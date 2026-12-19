@@ -77,6 +77,7 @@ impl SpecDecoder {
             ppl: false,
             ppl_k: 0,
             ppl_dump: false,
+            pf_i8: opts.pf_i8,
         };
         let draft = LlmEngine::load(draft, &dopt)?;
         if draft.cfg.vocab != target.cfg.vocab {

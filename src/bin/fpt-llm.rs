@@ -203,6 +203,9 @@ fn engine_opts(args: &[String], max_ctx: usize, nlog: usize) -> LlmOptions {
     if args.iter().any(|a| a == "--no-pfx") {
         o.no_pfx = true;
     }
+    if args.iter().any(|a| a == "--pf-i8") {
+        o.pf_i8 = true;
+    }
     o
 }
 
@@ -299,6 +302,40 @@ fn run(args: &[String]) -> Result<(), String> {
         "profile" => {
             // fpt-llm profile <gguf> [context_len]: per-kernel device time of one decode step
             let path = args.get(2).ok_or("usage: fpt-llm profile <gguf> [ctx]")?;
+            // --prefill n: per-kernel device time of prompt chunks instead (n chunks of
+            // --pf tokens from position 0, averaged per chunk)
+            if let Some(nc) = opt(&args, "--prefill") {
+                let nc: usize = nc.parse().map_err(|_| format!("bad --prefill {nc}"))?;
+                let o = engine_opts(&args, 0, 0);
+                // the engine rounds the chunk up to a multiple of 64
+                let pf = o.pf.max(1).div_ceil(64) * 64;
+                let eng = LlmEngine::load(path, &engine_opts(&args, nc * pf + 64, 0))?;
+                let (rows, graph_us) = eng.profile_prefill(nc)?;
+                let total: f64 = rows.iter().map(|r| r.2).sum();
+                let c = &eng.cfg;
+                let flop = |name: &str| -> f64 {
+                    let (l, p) = (c.n_layer as f64, eng.pf as f64);
+                    2.0 * p * l * match name {
+                        "pqkv" => (c.nq() + 2 * c.nkv()) * c.d,
+                        "pwo" => c.d * c.nq(),
+                        "pgu" => 2 * c.ffn * c.d,
+                        "pdn" => c.d * c.ffn,
+                        _ => 0,
+                    } as f64
+                };
+                println!(
+                    "{nc} chunks of {} tokens: graph {graph_us:.0} us/chunk ({:.0} tok/s); sum of kernels {total:.0} us",
+                    eng.pf,
+                    eng.pf as f64 * 1e6 / graph_us
+                );
+                println!("{:8} {:>5} {:>10} {:>7} {:>8} {:>5} {:>6}", "kernel", "calls", "us/chunk", "share", "TFLOPS", "regs", "local");
+                for (n, calls, us, regs, local) in &rows {
+                    let f = flop(n);
+                    let tf = if f > 0.0 { format!("{:.1}", f / us / 1e6) } else { "-".into() };
+                    println!("{n:8} {calls:5} {us:10.1} {:6.1}% {tf:>8} {regs:5} {local:6}", us / total * 100.0);
+                }
+                return Ok(());
+            }
             let ctx: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
             let m: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
             let reps = 20;

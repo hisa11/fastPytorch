@@ -461,6 +461,28 @@ pub fn cb_tables(cb: &[f32]) -> [u32; 4] {
     t
 }
 
+/// A codebook as int8 levels for the int8 tensor-core path: bytes (two's complement,
+/// level k in byte k % 4 of word k / 4) and the scale s with level ~= s x byte.  The
+/// multiplier 1 / s is searched in [100, 127] / max |level| for the smallest largest
+/// rounding error (exact for the uniform odd-integer grids: then the largest exact one).
+pub fn cb_i8(cb: &[f32]) -> ([u32; 2], f32) {
+    let lmax = cb.iter().fold(0f32, |m, &v| m.max(v.abs()));
+    let err = |m: f32| cb.iter().map(|&v| ((v * m).round() / m - v).abs()).fold(0f32, f32::max);
+    let mut best = 127.0 / lmax;
+    for i in 0..=2700 {
+        let m = (100.0 + i as f32 * 0.01) / lmax;
+        // ties: the larger multiplier (more of the int8 range)
+        if err(m) <= err(best) {
+            best = m;
+        }
+    }
+    let mut t = [0u32; 2];
+    for (k, &v) in cb.iter().enumerate() {
+        t[k / 4] |= ((v * best).round() as i32 as u8 as u32) << (8 * (k % 4));
+    }
+    (t, 1.0 / best)
+}
+
 /// Orthonormal Walsh-Hadamard transform in place (natural order, length a power of 2).
 pub fn fwht(v: &mut [f32]) {
     let n = v.len();

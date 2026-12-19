@@ -135,20 +135,26 @@ pub struct LlmOptions {
     pub ppl_k: usize,
     /// with `ppl`: keep each chunk's full logits for `teacher_topk` (a teacher engine)
     pub ppl_dump: bool,
+    /// int8 tensor-core GEMMs on the prefill path and in wide batched steps: the
+    /// activations quantised to int8 per token and group of 32 inputs (w_gs with
+    /// low-bit weights), as llama.cpp's MMQ does
+    pub pf_i8: bool,
 }
 
 impl Default for LlmOptions {
     fn default() -> Self {
-        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false, ppl_k: 0, ppl_dump: false }
+        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false, ppl_k: 0, ppl_dump: false, pf_i8: false }
     }
 }
 
 const NSPLIT: usize = 64;
 pub const MMAX: usize = 16;
-const ST_BYTES: usize = 2048;
+/// most slots of batched decoding (above MMAX: wide steps on the prefill GEMMs)
+pub const BMAX: usize = 64;
+const ST_BYTES: usize = 8192;
 const ST_TOKS: u64 = 64;
 /// start of the batched-decoding slot table in the state block (kept across `begin`)
-const ST_BS: usize = 1600;
+const ST_BS: usize = 4096;
 
 #[derive(Clone, Debug)]
 struct WOffs {
@@ -632,6 +638,8 @@ pub struct LlmEngine {
     graphs: Vec<StepGraph>,
     /// prefill chunk (0 = disabled)
     pub pf: usize,
+    /// int8 prefill GEMMs (k_q8 before each)
+    pf_i8: bool,
     pub(crate) st: CUdeviceptr,
     prompt: CUdeviceptr,
     pub(crate) outb: CUdeviceptr,
@@ -800,17 +808,30 @@ impl LlmEngine {
         } else {
             0
         };
-        let mbuf = MMAX.max(pf);
+        let slots = opts.slots.max(1);
+        // rows of a step: tokens of a prefill chunk, of a plain step, or slots
+        let mbuf = MMAX.max(pf).max(slots);
+        let prows = MMAX.max(slots);
         let o_x = take(mbuf * d * 4);
         let o_xn = take(mbuf * d * 4);
         let o_qb = take(mbuf * nq * 4);
         let o_xh = take(mbuf * d * 2);
         let o_aoh = take(mbuf * nq * 2);
         let o_hbh = take(mbuf * ffn * 2);
-        let o_part = take(NSPLIT * MMAX * h * (cfg.hd + 2) * 4);
-        let slots = opts.slots.max(1);
-        if slots > MMAX || slots * cfg.n_kv > 128 {
-            return Err(format!("{slots} slots: at most {MMAX} and slots x kv heads <= 128"));
+        let o_part = take(NSPLIT * prows * h * (cfg.hd + 2) * 4);
+        // int8 prefill GEMMs: a chunk's int8 activations and their scales (one per
+        // token and group of 32 inputs, at most)
+        let pf_i8 = pf > 0 && opts.pf_i8;
+        let kmax = d.max(nq).max(ffn);
+        // (rows: a chunk or a wide step's slots; the scales' row stride is PF, which is
+        // >= 64 = BMAX)
+        let o_xqb = take(if pf_i8 { mbuf * kmax } else { 4 });
+        let o_xqs = take(if pf_i8 { kmax / 32 * pf * 4 } else { 4 });
+        if slots > BMAX || slots * cfg.n_kv > 512 {
+            return Err(format!("{slots} slots: at most {BMAX} and slots x kv heads <= 512"));
+        }
+        if slots > MMAX && (pf == 0 || lm_mode != LmMode::TwoStage || v % 128 != 0 || opts.spec.is_some()) {
+            return Err(format!("{slots} slots (more than {MMAX}) need the prefill path, the two-stage output head, a vocabulary multiple of 128 and no draft model"));
         }
         let o_prompt = take(opts.max_ctx * 4);
         let o_bout = take(slots * opts.max_ctx * 4);
@@ -844,7 +865,7 @@ impl LlmEngine {
         let o_ppllog = take(if dump { pf * v * 4 } else { 4 });
         let o_out = take(opts.max_ctx * 4);
         let o_log = take(opts.nlog.max(1) * v * 4);
-        let o_lga = take(MMAX * v * 4);
+        let o_lga = take(prows * v * 4);
         if opts.kv8 && cfg.hd % 32 != 0 {
             return Err(format!("int8 KV cache needs a head dim multiple of 32 (got {})", cfg.hd));
         }
@@ -915,6 +936,7 @@ impl LlmEngine {
             lm_mode,
             graphs: Vec::new(),
             pf: 0,
+            pf_i8,
             st: rbuf + o_st as u64,
             prompt: rbuf + o_prompt as u64,
             outb: rbuf + o_out as u64,
@@ -1067,6 +1089,7 @@ impl LlmEngine {
         let wset = |i: usize| -> u32 { sets.iter().map(|s| s[i]).chain(eng.alt.iter().map(|a| a.0[i])).fold(0, |m, b| m | 1 << b) };
         let cb3 = model::cb_tables(&model::wq_codebook(3, opts.w_uniform));
         let cb2 = model::cb_tables(&model::wq_codebook(2, opts.w_uniform));
+        let (cb3i, cb2i) = (model::cb_i8(&model::wq_codebook(3, opts.w_uniform)), model::cb_i8(&model::wq_codebook(2, opts.w_uniform)));
         let defs: Vec<(&str, String)> = vec![
             ("D", d.to_string()),
             ("NQ", nq.to_string()),
@@ -1122,6 +1145,17 @@ impl LlmEngine {
             ("KC", format!("0x{:x}ull", rbuf + o_kc as u64)),
             ("VC", format!("0x{:x}ull", rbuf + o_vc as u64)),
             ("KV8", (opts.kv8 as u8).to_string()),
+            ("PF_I8", (pf_i8 as u8).to_string()),
+            ("XQB", format!("0x{:x}ull", rbuf + o_xqb as u64)),
+            ("XQS", format!("0x{:x}ull", rbuf + o_xqs as u64)),
+            // k blocks per activation scale: the weights' scale group with low-bit weights
+            // (also for Q4_0 matrices of a mixed plan: 32 w_gs-input groups then)
+            ("XG", if all_bits.iter().any(|&b| b > 0) { opts.w_gs / 32 } else { 1 }.to_string()),
+            ("WCB3_I8L", format!("0x{:08x}u", cb3i.0[0])),
+            ("WCB3_I8H", format!("0x{:08x}u", cb3i.0[1])),
+            ("WCB2_I8", format!("0x{:08x}u", cb2i.0[0])),
+            ("WCB3_S", format!("{:.9e}f", cb3i.1)),
+            ("WCB2_S", format!("{:.9e}f", cb2i.1)),
             ("KVQ", opts.kv_bits.to_string()),
             ("KVROT", (kv_rot as u8).to_string()),
             ("KCB", opts.kv_cb[0].to_string()),
@@ -1206,9 +1240,9 @@ impl LlmEngine {
         if !opts.ms.contains(&1) || opts.ms.iter().any(|&m| m == 0 || m > MMAX) {
             return Err(format!("token counts {:?}: need 1 and values in 1..={MMAX}", opts.ms));
         }
-        src += &format!("#define MMAX {MMAX}\n");
+        src += &format!("#define MMAX {MMAX}\n#define PROWS {prows}\n");
         let mut ms = opts.ms.clone();
-        if slots > 1 && !ms.contains(&slots) {
+        if slots > 1 && slots <= MMAX && !ms.contains(&slots) {
             ms.push(slots);
         }
         if let Some(sp) = opts.spec {
@@ -1229,8 +1263,11 @@ impl LlmEngine {
         src += kernels::PREFILL;
         src += kernels::FINISH;
         if slots > 1 {
-            src += &kernels::batch_wrappers(slots);
+            src += &kernels::batch_wrappers(slots, MMAX);
             src += kernels::BATCH_SRC;
+        }
+        if slots > MMAX {
+            src += kernels::WIDE_SRC;
         }
         if kv_rot {
             src += kernels::ROT_SRC;
@@ -1388,6 +1425,7 @@ impl LlmEngine {
             v.push(self.kern("rms", "k_rms_m1", (pu, 1), 256, vec![2 * l, -1])?);
             v.extend(self.had_kern("d", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 0, dy)?);
+            v.extend(self.q8_kern(0, pu, dy)?);
             v.push(self.kern("pqkv", "k_pqkv", (tt, rb(c.nq() + 2 * c.nkv())), 256, vec![l, dy])?);
             if self.kv_rot() {
                 v.push(self.kern("rot", "k_rot", (pu, 1), 256, vec![l, 0, dy])?);
@@ -1401,13 +1439,16 @@ impl LlmEngine {
             }
             v.extend(self.had_kern("q", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 1, dy)?);
+            v.extend(self.q8_kern(1, pu, dy)?);
             v.push(self.kern("pwo", "k_pwo", (tt, rb(c.d)), 256, vec![l, dy])?);
             v.push(self.kern("rms", "k_rms_m1", (pu, 1), 256, vec![2 * l + 1, -1])?);
             v.extend(self.had_kern("d", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 2, dy)?);
+            v.extend(self.q8_kern(0, pu, dy)?);
             v.push(self.kern("pgu", "k_pgu", (tt, rb(2 * c.ffn)), 256, vec![l, dy])?);
             v.extend(self.had_kern("f", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 3, dy)?);
+            v.extend(self.q8_kern(2, pu, dy)?);
             v.push(self.kern("pdn", "k_pdn", (tt, rb(c.d)), 256, vec![l, dy])?);
         }
         if let Some(k) = self.requant_kern(pf as i32, dy, 1)? {
@@ -1467,6 +1508,9 @@ impl LlmEngine {
     /// One batched decoding step: token m = slot m (own position and cache), output
     /// head on every row, then each active slot appends its argmax.
     fn batch_kernels(&self, b: usize) -> Result<Vec<Kern>, String> {
+        if b > MMAX {
+            return self.wide_kernels(b);
+        }
         let c = &self.cfg;
         let rows = |n: usize| n.div_ceil(32) as u32;
         let bu = b as u32;
@@ -1498,7 +1542,56 @@ impl LlmEngine {
             v.push(self.kern("kvpack", "k_kvpack", ((2 * c.n_kv * b) as u32, c.n_layer as u32), 256, vec![0, 0, 1])?);
         }
         v.extend(self.head_kernels(b, -1, 0)?);
-        v.push(self.kern("bfinish", "k_bfinish", (1, 1), 32, vec![b as i32])?);
+        v.push(self.kern("bfinish", "k_bfinish", (1, 1), (MMAX.max(b).div_ceil(32) * 32) as u32, vec![b as i32])?);
+        Ok(v)
+    }
+
+    /// A batched step of more than MMAX slots: the prefill GEMMs over the b rows (row m
+    /// = slot m) with the batched epilogues, attention and bookkeeping, and the
+    /// two-stage head with a GEMM first stage.
+    fn wide_kernels(&self, b: usize) -> Result<Vec<Kern>, String> {
+        let c = &self.cfg;
+        let bu = b as u32;
+        let (tt, bi) = (b.div_ceil(64) as u32, b as i32);
+        let rb = |n: usize| (n / 128) as u32;
+        let br = b / 2;
+        let bns = NSPLIT.div_ceil(br);
+        let mut v = vec![self.kern("embed", &format!("k_bembed_m{b}"), (bu, 1), 256, vec![])?];
+        let attn_block = (c.n_head / c.n_kv * 32) as u32;
+        for l in 0..c.n_layer as i32 {
+            v.push(self.kern("rms", "k_rms_m1", (bu, 1), 256, vec![2 * l, -1])?);
+            v.extend(self.had_kern("d", bu, bi, 0)?);
+            v.extend(self.q8_kern(0, bu, -bi)?);
+            v.push(self.kern("qkv", "k_wqkv", (tt, rb(c.nq() + 2 * c.nkv())), 256, vec![l, bi])?);
+            if self.kv_rot() {
+                v.push(self.kern("rot", "k_rot", (bu, 1), 256, vec![l, 1, -1])?);
+            }
+            v.push(self.kern("attn", &format!("k_battn_m{b}"), (c.n_kv as u32, (bns * b) as u32), attn_block, vec![l])?);
+            if self.kv_rot() {
+                v.push(self.kern("unrot", "k_unrot", (bu, 1), 256, vec![l, -1])?);
+            }
+            v.extend(self.had_kern("q", bu, bi, 0)?);
+            v.extend(self.q8_kern(1, bu, -bi)?);
+            v.push(self.kern("wo", "k_wwo", (tt, rb(c.d)), 256, vec![l, bi])?);
+            v.push(self.kern("rms", "k_rms_m1", (bu, 1), 256, vec![2 * l + 1, -1])?);
+            v.extend(self.had_kern("d", bu, bi, 0)?);
+            v.extend(self.q8_kern(0, bu, -bi)?);
+            v.push(self.kern("gu", "k_wgu", (tt, rb(2 * c.ffn)), 256, vec![l, bi])?);
+            v.extend(self.had_kern("f", bu, bi, 0)?);
+            v.extend(self.q8_kern(2, bu, -bi)?);
+            v.push(self.kern("dn", "k_wdn", (tt, rb(c.d)), 256, vec![l, bi])?);
+        }
+        if self.kv_pack() {
+            v.push(self.kern("kvpack", "k_kvpack", ((2 * c.n_kv * b) as u32, c.n_layer as u32), 256, vec![0, 0, 1])?);
+        }
+        // output head (two-stage): final norm of every row, stage 1 GEMM, stage 2
+        v.push(self.kern("rms", "k_rms_m1", (bu, 1), 256, vec![-1, -1])?);
+        if self.opts.lm_bits > 0 {
+            v.push(self.kern("had", "k_had_d", (bu, (c.d / model::had_block(c.d)) as u32), 256, vec![bi, 0])?);
+        }
+        v.push(self.kern("lmq", "k_wlmq", (tt, rb(c.vocab)), 256, vec![bi])?);
+        v.push(self.kern("lmr", "k_wlmr", ((c.vocab as u32).div_ceil(256), bu), 256, vec![])?);
+        v.push(self.kern("bfinish", "k_bfinish", (1, 1), (MMAX.max(b).div_ceil(32) * 32) as u32, vec![bi])?);
         Ok(v)
     }
 
@@ -1514,6 +1607,14 @@ impl LlmEngine {
         let c = &self.cfg;
         let nt = [c.d, c.nq(), c.d, c.ffn][which as usize] / 128;
         Ok(Some(self.kern("hacc", "k_hacc", ((nt * (nt + 1) / 2) as u32, 1), 256, vec![l, which, dyn_])?))
+    }
+
+    /// The int8 activations of a prefill GEMM (which: 0 XH, 1 AOH, 2 HBH), with int8 GEMMs.
+    fn q8_kern(&self, which: i32, rows: u32, dyn_: i32) -> Result<Option<Kern>, String> {
+        if !self.pf_i8 {
+            return Ok(None);
+        }
+        Ok(Some(self.kern("q8", "k_q8", (rows, 1), 256, vec![which, dyn_])?))
     }
 
     /// Online rotation of the activations entering a rotated weight matrix (`w_rot`):
@@ -2281,6 +2382,73 @@ impl LlmEngine {
                 (cu.cuEventDestroy_v2)(e);
             }
             Ok((acc, ms as f64 * 1e3 / reps as f64))
+        }
+    }
+
+    /// Per-kernel device time of prompt processing: `chunks` full chunks of `pf`
+    /// tokens (positions 0 .. chunks pf), each kernel of a chunk timed on its own
+    /// between events, in order, then the chunk finished as the "pf" graph does.
+    /// Returns (name, calls per chunk, mean us per chunk, registers, local bytes) and
+    /// the mean replay time of the whole "pf" graph per chunk on a second pass.
+    pub fn profile_prefill(&self, chunks: usize) -> Result<(Vec<(String, usize, f64, i32, i32)>, f64), String> {
+        if self.pf == 0 || chunks == 0 {
+            return Err("profile_prefill needs prefill chunks (pf > 0) and chunks >= 1".into());
+        }
+        let cu = &self.gpu.cu;
+        let vocab = self.cfg.vocab as u32;
+        let prompt: Vec<u32> = (0..(chunks * self.pf) as u32).map(|i| (1000 + i % 5000) % vocab).collect();
+        let ks = self.prefill_kernels(false, false)?;
+        let fin = self.kern("finish", "k_finish", (1, 1), 1, vec![self.pf as i32, 0])?;
+        let mut ev = [std::ptr::null_mut(); 2];
+        let mut acc: Vec<(String, usize, f64, i32, i32)> = Vec::new();
+        unsafe {
+            for e in ev.iter_mut() {
+                ck(cu, (cu.cuEventCreate)(e, 0), "cuEventCreate")?;
+            }
+            self.begin(&prompt)?;
+            self.sync()?;
+            for _ in 0..chunks {
+                for kn in ks.iter() {
+                    let name = kn.name.to_string();
+                    let mut ms = 0f32;
+                    (cu.cuEventRecord)(ev[0], self.stream);
+                    ck(cu, self.launch_kern(kn), "profiled kernel")?;
+                    (cu.cuEventRecord)(ev[1], self.stream);
+                    ck(cu, (cu.cuEventSynchronize)(ev[1]), "profile")?;
+                    (cu.cuEventElapsedTime)(&mut ms, ev[0], ev[1]);
+                    let us = ms as f64 * 1e3 / chunks as f64;
+                    let (mut regs, mut local) = (0, 0);
+                    (cu.cuFuncGetAttribute)(&mut regs, cuda::CU_FUNC_ATTRIBUTE_NUM_REGS, kn.f);
+                    (cu.cuFuncGetAttribute)(&mut local, cuda::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kn.f);
+                    match acc.iter_mut().find(|e| e.0 == name) {
+                        Some(e) => {
+                            e.1 += 1;
+                            e.2 += us;
+                        }
+                        None => acc.push((name, 1, us, regs, local)),
+                    }
+                }
+                ck(cu, self.launch_kern(&fin), "k_finish")?;
+            }
+            self.sync()?;
+            for e in acc.iter_mut() {
+                e.1 /= chunks;
+            }
+            // the same chunks through the captured graph
+            self.begin(&prompt)?;
+            self.sync()?;
+            let mut ms = 0f32;
+            (cu.cuEventRecord)(ev[0], self.stream);
+            for _ in 0..chunks {
+                self.launch_on("pf", 1, self.stream)?;
+            }
+            (cu.cuEventRecord)(ev[1], self.stream);
+            ck(cu, (cu.cuEventSynchronize)(ev[1]), "profile graph")?;
+            (cu.cuEventElapsedTime)(&mut ms, ev[0], ev[1]);
+            for e in ev {
+                (cu.cuEventDestroy_v2)(e);
+            }
+            Ok((acc, ms as f64 * 1e3 / chunks as f64))
         }
     }
 

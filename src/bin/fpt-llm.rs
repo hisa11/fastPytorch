@@ -23,6 +23,29 @@ fn parse_plan(spec: &str, n_layer: usize) -> Result<Vec<[u8; 4]>, String> {
     Ok(v)
 }
 
+/// Apply `--alt-plan` on top of the loaded main weights via `use_alt`.
+/// Returns a per-layer mask marking which matrices are now taken from the alternative weights.
+fn apply_alt_plan(eng: &LlmEngine, o: &LlmOptions, ab: [u8; 4], spec: &str) -> Result<Vec<[bool; 4]>, String> {
+    let plan = parse_plan(spec, eng.cfg.n_layer)?;
+    let mut in_alt = vec![[false; 4]; eng.cfg.n_layer];
+    let mut n = 0usize;
+    for (l, s) in plan.iter().enumerate() {
+        let lb = o.layer_bits(l);
+        for i in 0..4 {
+            if s[i] != lb[i] {
+                if s[i] != ab[i] {
+                    return Err(format!("plan layer {l}: {s:?} needs bits the weights do not have"));
+                }
+                eng.use_alt(l, i, true)?;
+                in_alt[l][i] = true;
+                n += 1;
+            }
+        }
+    }
+    eprintln!("{n} matrices from {}", o.w_alt.as_deref().unwrap_or(""));
+    Ok(in_alt)
+}
+
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -621,6 +644,9 @@ fn run(args: &[String]) -> Result<(), String> {
             // (layer, matrix, alt bits, bytes saved, dnll)
             let mut items: Vec<(usize, usize, u8, i64, f64)> = Vec::new();
             for line in tsv.lines().skip(1) {
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let f: Vec<&str> = line.split('\t').collect();
                 let p = |i: usize| f.get(i).ok_or("short tsv line".to_string());
                 items.push((p(0)?.parse().map_err(|_| "layer")?, p(1)?.parse().map_err(|_| "matrix")?, p(3)?.parse().map_err(|_| "bits")?, p(4)?.parse().map_err(|_| "bytes")?, p(col)?.parse().map_err(|_| "dnll")?));
@@ -667,31 +693,77 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", s.join(","));
         }
         "wq-sens" => {
-            // fpt-llm wq-sens <gguf> <text file> --wq <file> --alt <file> [--windows n]
-            // [--ctx n] [--out tsv]: what storing one matrix with the bits of the
-            // alternative weights (same quantize --alt run) costs.  For each (layer,
-            // matrix) whose bits differ, the matrix alone is switched and the mean NLL
-            // is measured on calibration windows from the end of the text (the windows
-            // `ppl` scores are at its start); the table lists the NLL increase and the
-            // bytes saved
+            // fpt-llm wq-sens <gguf> <text file> --wq <file> --alt <file> [--alt-plan <plan>]
+            // [--only <file>] [--skip n] [--windows n] [--ctx n] [--out tsv]: what storing
+            // one matrix with the bits of the alternative weights (same quantize --alt run)
+            // costs.  With --alt-plan, that plan is the baseline and each matrix is flipped
+            // once (main->alt or alt->main); TSV bytes_saved and dnll are always relative to
+            // main->alt (cost of being at alt bits), and `start` is 1 when the baseline had
+            // alt bits.  Windows come from the end of the text unless --skip n takes nwin
+            // windows starting after skipping the first n windows.
             let path = args.get(2).ok_or("usage: fpt-llm wq-sens <gguf> <text file> --wq <file> --alt <file>")?;
             let text = std::fs::read_to_string(args.get(3).ok_or("text file")?).map_err(|e| e.to_string())?;
             let ctx: usize = opt(&args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(2048);
             let nwin: usize = opt(&args, "--windows").and_then(|s| s.parse().ok()).unwrap_or(8);
+            if nwin == 0 {
+                return Err("--windows must be >= 1".into());
+            }
             let alt = opt(&args, "--alt").ok_or("--alt <file>")?;
             let tk = Tokenizer::from_gguf(&Gguf::open(path)?)?;
             let toks = tk.encode(&text);
-            if toks.len() < nwin * ctx {
-                return Err("text too short for the windows".into());
-            }
-            let wins: Vec<Vec<u32>> = (0..nwin)
-                .map(|i| {
-                    let e = toks.len() - i * ctx;
-                    let mut w = toks[e - ctx..e].to_vec();
-                    w[0] = tk.bos;
-                    w
-                })
-                .collect();
+            let skip_n: Option<usize> = match opt(&args, "--skip") {
+                Some(s) => Some(s.parse().map_err(|_| format!("bad --skip {s}"))?),
+                None => None,
+            };
+            let wins: Vec<Vec<u32>> = match skip_n {
+                Some(skip) => {
+                    let nwin_all = toks.len() / ctx;
+                    if skip > nwin_all || nwin > nwin_all - skip {
+                        return Err(format!("--skip {skip} --windows {nwin}: text has only {nwin_all} windows of {ctx}"));
+                    }
+                    (0..nwin)
+                        .map(|i| {
+                            let mut w = toks[(skip + i) * ctx..(skip + i + 1) * ctx].to_vec();
+                            w[0] = tk.bos;
+                            w
+                        })
+                        .collect()
+                }
+                None => {
+                    if toks.len() < nwin * ctx {
+                        return Err("text too short for the windows".into());
+                    }
+                    (0..nwin)
+                        .map(|i| {
+                            let e = toks.len() - i * ctx;
+                            let mut w = toks[e - ctx..e].to_vec();
+                            w[0] = tk.bos;
+                            w
+                        })
+                        .collect()
+                }
+            };
+            let only: Option<std::collections::BTreeSet<(usize, usize)>> = match opt(&args, "--only") {
+                Some(p) => {
+                    let s = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+                    let mut set = std::collections::BTreeSet::new();
+                    for line in s.lines() {
+                        let line = line.trim();
+                        if line.is_empty() || line.starts_with('#') {
+                            continue;
+                        }
+                        let mut it = line.split_whitespace();
+                        let l: usize = it.next().ok_or("bad --only line")?.parse().map_err(|_| format!("--only layer: {line}"))?;
+                        let i: usize = it.next().ok_or(format!("--only needs layer and matrix: {line}"))?.parse().map_err(|_| format!("--only matrix: {line}"))?;
+                        if it.next().is_some() || i >= 4 {
+                            return Err(format!("--only bad entry: {line}"));
+                        }
+                        set.insert((l, i));
+                    }
+                    Some(set)
+                }
+                None => None,
+            };
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
             o.ppl = true;
@@ -700,6 +772,15 @@ fn run(args: &[String]) -> Result<(), String> {
             let ah = engine::read_wq_header(alt)?;
             let eng = LlmEngine::load(path, &o)?;
             let cfg = eng.cfg.clone();
+            if let Some(ref set) = only {
+                if let Some(&(l, _)) = set.iter().find(|&&(l, _)| l >= cfg.n_layer) {
+                    return Err(format!("--only layer {l} out of range (0..{})", cfg.n_layer));
+                }
+            }
+            let in_alt = match opt(&args, "--alt-plan") {
+                Some(p) => apply_alt_plan(&eng, &o, ah.bits, p)?,
+                None => vec![[false; 4]; cfg.n_layer],
+            };
             // mean NLL: all positions after the first, and the second halves (as `ppl`)
             let score = || -> Result<(f64, f64), String> {
                 let (mut s, mut n, mut sh, mut nh) = (0f64, 0usize, 0f64, 0usize);
@@ -717,8 +798,12 @@ fn run(args: &[String]) -> Result<(), String> {
             };
             let t0 = std::time::Instant::now();
             let (b_all, b_half) = score()?;
-            eprintln!("base: nll {b_all:.5} (second halves {b_half:.5}), {nwin} windows of {ctx} from the end, {:.1} s", t0.elapsed().as_secs_f64());
-            let mut rows = vec!["layer\tmatrix\tbits\talt_bits\tbytes_saved\tdnll_all\tdnll_half".to_string()];
+            let where_s = match skip_n {
+                Some(sk) => format!("after skipping {sk}"),
+                None => "from the end".to_string(),
+            };
+            eprintln!("base: nll {b_all:.5} (second halves {b_half:.5}), {nwin} windows of {ctx} {where_s}, {:.1} s", t0.elapsed().as_secs_f64());
+            let mut rows = vec!["layer\tmatrix\tbits\talt_bits\tbytes_saved\tdnll_all\tdnll_half\tstart".to_string()];
             const NAMES: [&str; 4] = ["qkv", "wo", "gate/up", "down"];
             for l in 0..cfg.n_layer {
                 let lb = o.layer_bits(l);
@@ -726,14 +811,26 @@ fn run(args: &[String]) -> Result<(), String> {
                     if lb[i] == ah.bits[i] {
                         continue;
                     }
+                    if only.as_ref().is_some_and(|s| !s.contains(&(l, i))) {
+                        continue;
+                    }
                     let mut nb = lb;
                     nb[i] = ah.bits[i];
                     let saved = engine::layer_stride(&cfg, lb, o.w_gs) as i64 - engine::layer_stride(&cfg, nb, o.w_gs) as i64;
-                    eng.use_alt(l, i, true)?;
+                    let start = in_alt[l][i];
+                    eng.use_alt(l, i, !start)?;
                     let (a, h) = score()?;
-                    eng.use_alt(l, i, false)?;
-                    eprintln!("[{:6.0} s] layer {l:2} {:<7} {}->{}: dnll {:+.5} (halves {:+.5}), {saved} bytes", t0.elapsed().as_secs_f64(), NAMES[i], lb[i], ah.bits[i], a - b_all, h - b_half);
-                    rows.push(format!("{l}\t{i}\t{}\t{}\t{saved}\t{:.6}\t{:.6}", lb[i], ah.bits[i], a - b_all, h - b_half));
+                    eng.use_alt(l, i, start)?;
+                    // Always report the cost of this matrix being at alt bits (main -> alt).
+                    let (da, dh) = if start { (b_all - a, b_half - h) } else { (a - b_all, h - b_half) };
+                    let (from_b, to_b) = if start { (ah.bits[i], lb[i]) } else { (lb[i], ah.bits[i]) };
+                    eprintln!(
+                        "[{:6.0} s] layer {l:2} {:<7} {from_b}->{to_b} ({}): dnll {da:+.5} (halves {dh:+.5}), {saved} bytes",
+                        t0.elapsed().as_secs_f64(),
+                        NAMES[i],
+                        if start { "start=alt" } else { "start=main" }
+                    );
+                    rows.push(format!("{l}\t{i}\t{}\t{}\t{saved}\t{da:.6}\t{dh:.6}\t{}", lb[i], ah.bits[i], start as u8));
                 }
             }
             // switching everything back must give the base again
@@ -745,18 +842,43 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         "ppl" => {
-            // fpt-llm ppl <gguf> <text file> [--ctx n] [--windows n] [--kv int8] [--dump file]
+            // fpt-llm ppl <gguf> <text file> [--ctx n] [--skip n] [--windows n] [--kv int8] [--dump file]
             // perplexity as llama.cpp computes it: the text in windows of ctx tokens (the
             // first replaced by BOS), each scored on its second half
-            let path = args.get(2).ok_or("usage: fpt-llm ppl <gguf> <text file> [--ctx n] [--windows n]")?;
+            let path = args.get(2).ok_or("usage: fpt-llm ppl <gguf> <text file> [--ctx n] [--skip n] [--windows n]")?;
             let text = std::fs::read_to_string(args.get(3).ok_or("text file")?).map_err(|e| e.to_string())?;
             let ctx: usize = opt(&args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(2048);
             let tk = Tokenizer::from_gguf(&Gguf::open(path)?)?;
             let t0 = std::time::Instant::now();
             let toks = tk.encode(&text);
             let nwin_all = toks.len() / ctx;
-            let nwin: usize = opt(&args, "--windows").and_then(|s| s.parse().ok()).unwrap_or(nwin_all).min(nwin_all);
-            eprintln!("{} tokens ({:.1} s to tokenize), {nwin} windows of {ctx}", toks.len(), t0.elapsed().as_secs_f64());
+            let skip_arg = opt(&args, "--skip");
+            let skip: usize = match skip_arg {
+                Some(s) => s.parse().map_err(|_| format!("bad --skip {s}"))?,
+                None => 0,
+            };
+            if skip > nwin_all {
+                return Err(format!("--skip {skip}: text has only {nwin_all} windows of {ctx}"));
+            }
+            let avail = nwin_all - skip;
+            let nwin: usize = match opt(&args, "--windows") {
+                Some(s) => {
+                    let w: usize = s.parse().map_err(|_| format!("bad --windows {s}"))?;
+                    if skip_arg.is_some() && w > avail {
+                        return Err(format!("--skip {skip} --windows {w}: text has only {nwin_all} windows of {ctx}"));
+                    }
+                    w.min(avail)
+                }
+                None => avail,
+            };
+            if skip_arg.is_some() && nwin == 0 {
+                return Err(format!("--skip {skip}: no windows left (text has {nwin_all} windows of {ctx})"));
+            }
+            if skip > 0 {
+                eprintln!("{} tokens ({:.1} s to tokenize), {nwin} windows of {ctx} (skip {skip})", toks.len(), t0.elapsed().as_secs_f64());
+            } else {
+                eprintln!("{} tokens ({:.1} s to tokenize), {nwin} windows of {ctx}", toks.len(), t0.elapsed().as_secs_f64());
+            }
             let mut o = engine_opts(&args, ctx, 0);
             o.lm = LmMode::Exact;
             o.ppl = true;
@@ -777,21 +899,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let eng = LlmEngine::load(path, &o)?;
             if let Some(p) = opt(&args, "--alt-plan") {
                 let ab = engine::read_wq_header(o.w_alt.as_deref().ok_or("--alt-plan needs --alt")?)?.bits;
-                let plan = parse_plan(p, eng.cfg.n_layer)?;
-                let mut n = 0;
-                for (l, s) in plan.iter().enumerate() {
-                    let lb = o.layer_bits(l);
-                    for i in 0..4 {
-                        if s[i] != lb[i] {
-                            if s[i] != ab[i] {
-                                return Err(format!("plan layer {l}: {s:?} needs bits the weights do not have"));
-                            }
-                            eng.use_alt(l, i, true)?;
-                            n += 1;
-                        }
-                    }
-                }
-                eprintln!("{n} matrices from {}", o.w_alt.as_deref().unwrap_or(""));
+                apply_alt_plan(&eng, &o, ab, p)?;
             }
             if let Some(nc) = opt(&args, "--kv-center").and_then(|t| t.parse::<usize>().ok()) {
                 // offsets from the end of the text (disjoint from the scored windows)
@@ -810,7 +918,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let mut dump = Vec::new();
             let mut ids = Vec::new();
             for w in 0..nwin {
-                let mut win = toks[w * ctx..(w + 1) * ctx].to_vec();
+                let mut win = toks[(skip + w) * ctx..(skip + w + 1) * ctx].to_vec();
                 win[0] = tk.bos;
                 ids.extend_from_slice(&win);
                 let nll = match opt(&args, "--decode").and_then(|t| t.parse::<usize>().ok()) {

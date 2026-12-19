@@ -29,11 +29,16 @@ fn optn<T: std::str::FromStr>(args: &[String], k: &str, d: T) -> T {
     opt(args, k).and_then(|s| s.parse().ok()).unwrap_or(d)
 }
 /// positional arguments (not options or their values)
+/// Options without a value (every other `--name` takes the next argument).
+const SWITCHES: [&str; 2] = ["--profile", "--exact"];
+
 fn positional(args: &[String]) -> Vec<String> {
     let mut v = Vec::new();
     let mut i = 2;
     while i < args.len() {
-        if args[i].starts_with("--") {
+        if SWITCHES.contains(&args[i].as_str()) {
+            i += 1;
+        } else if args[i].starts_with("--") {
             i += 2;
         } else {
             v.push(args[i].clone());
@@ -97,6 +102,13 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    // --profile / --exact are FPT_PROFILE / FPT_GEMM_EXACT as flags.  Dev::new reads
+    // them, so they are set here, before anything else runs (still single-threaded).
+    for (flag, var) in [("--profile", "FPT_PROFILE"), ("--exact", "FPT_GEMM_EXACT")] {
+        if args.iter().any(|a| a == flag) {
+            unsafe { std::env::set_var(var, "1") };
+        }
+    }
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
     let pos = positional(&args);
     match cmd {
@@ -502,6 +514,7 @@ fn train(args: &[String], pos: &[String]) -> Result<(), String> {
         m.save(&format!("{out}.last"))?;
         eprintln!("kept {out} (val loss {best:.4}); last state in {out}.last");
     }
+    dev.profile_report();
     Ok(())
 }
 

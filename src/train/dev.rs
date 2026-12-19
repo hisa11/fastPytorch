@@ -17,6 +17,8 @@ pub struct Dev {
     pub live: Cell<usize>,
     pub peak: Cell<usize>,
     pub reserved: Cell<usize>,
+    /// FPT_PROFILE: per-key (launch count, total GPU seconds); None when profiling is off
+    prof: Option<RefCell<HashMap<String, (u64, f64)>>>,
 }
 
 /// A kernel argument.
@@ -49,7 +51,9 @@ impl Dev {
         gpu.bind()?;
         // FPT_GEMM_EXACT: 3xTF32 GEMMs (about fp32 accuracy, 3x the tensor-core work)
         let exact = std::env::var_os("FPT_GEMM_EXACT").is_some();
-        let cubin = gpu.compile(super::kernels::SRC, &["-std=c++17", if exact { "-DGEMM3X=1" } else { "-DGEMM3X=0" }])?;
+        // flash::SRC is appended so its kernels share the typedefs and helpers of kernels::SRC
+        let src = format!("{}\n{}", super::kernels::SRC, super::flash::SRC);
+        let cubin = gpu.compile(&src, &["-std=c++17", if exact { "-DGEMM3X=1" } else { "-DGEMM3X=0" }])?;
         let cu = &gpu.cu;
         let mut module = std::ptr::null_mut();
         ck(cu, unsafe { (cu.cuModuleLoadData)(&mut module, cubin.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
@@ -64,6 +68,7 @@ impl Dev {
             live: Cell::new(0),
             peak: Cell::new(0),
             reserved: Cell::new(0),
+            prof: std::env::var_os("FPT_PROFILE").map(|_| RefCell::new(HashMap::new())),
         })))
     }
 
@@ -150,6 +155,49 @@ impl Dev {
     }
 
     pub fn launch(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A]) -> Result<(), String> {
+        self.launch_l(name, grid, block, args, None::<fn() -> String>)
+    }
+
+    /// FPT_PROFILE=1 times every launch (GPU time, via a stream sync before and after) and
+    /// `profile_report` prints the per-kernel table.  This serialises the launches, so the
+    /// tok/s printed while profiling is not representative.
+    /// `label` builds the profile key (default: the kernel name); it only runs when profiling.
+    fn launch_l<F: FnOnce() -> String>(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A], label: Option<F>) -> Result<(), String> {
+        let Some(prof) = &self.prof else {
+            return self.launch_raw(name, grid, block, args);
+        };
+        self.sync()?;
+        let t = std::time::Instant::now();
+        self.launch_raw(name, grid, block, args)?;
+        self.sync()?;
+        let dt = t.elapsed().as_secs_f64();
+        let key = match label {
+            Some(l) => l(),
+            None => name.to_string(),
+        };
+        let mut p = prof.borrow_mut();
+        let e = p.entry(key).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += dt;
+        Ok(())
+    }
+
+    /// Print the FPT_PROFILE table to stderr (nothing when profiling is off).
+    pub fn profile_report(&self) {
+        let Some(prof) = &self.prof else { return };
+        let p = prof.borrow();
+        let mut rows: Vec<(&String, u64, f64)> = p.iter().map(|(k, v)| (k, v.0, v.1)).collect();
+        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+        let total: f64 = rows.iter().map(|r| r.2).sum();
+        let count: u64 = rows.iter().map(|r| r.1).sum();
+        eprintln!("{:>10} {:>6} {:>8} {:>10}  key", "total ms", "%", "count", "avg us");
+        for (k, n, t) in &rows {
+            eprintln!("{:>10.2} {:>5.1}% {:>8} {:>10.1}  {}", t * 1e3, 100.0 * t / total.max(1e-12), n, t * 1e6 / *n as f64, k);
+        }
+        eprintln!("total {:.2} ms over {} launches", total * 1e3, count);
+    }
+
+    fn launch_raw(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A]) -> Result<(), String> {
         let f = self.func(name)?;
         let mut vals: Vec<u64> = args
             .iter()
@@ -225,7 +273,7 @@ impl Dev {
             (_, false, _) => "k_gemm_kwn",
         };
         let z = batch.outer * batch.inner;
-        self.launch(
+        self.launch_l(
             name,
             (n.div_ceil(64) as u32, m.div_ceil(64) as u32, z as u32),
             128,
@@ -251,6 +299,7 @@ impl Dev {
                 A::F(alpha),
                 A::F(beta),
             ],
+            Some(|| format!("{name} m{m} n{n} k{k} z{z}")),
         )
     }
 }

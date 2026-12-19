@@ -6,6 +6,7 @@
 pub mod autograd;
 pub mod bpe;
 pub mod dev;
+pub mod flash;
 pub mod gguf_write;
 pub mod kernels;
 pub mod lora;

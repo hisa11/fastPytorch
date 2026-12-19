@@ -101,7 +101,7 @@ impl Qft {
         let g = Gguf::open(gguf_path)?;
         let cfg = LlmConfig::from_gguf(&g)?;
         let (hdr, file) = engine::open_wq(wq_path)?;
-        if hdr.bits.contains(&0) {
+        if (0..hdr.layers).any(|l| hdr.layer_bits(l).contains(&0)) {
             return Err("every matrix must be low-bit (no Q4_0 matrices in the file)".into());
         }
         if !hdr.rot || hdr.signs {
@@ -112,20 +112,22 @@ impl Qft {
     }
 
     fn read_block(&self, l: usize) -> R<Vec<u8>> {
-        let mut b = vec![0u8; self.hdr.stride];
+        let (off, len) = self.hdr.layer_span(&self.cfg, l);
+        let mut b = vec![0u8; len];
         self.file
-            .read_exact_at(&mut b, (engine::WQ_HEADER_BYTES + l * self.hdr.stride) as u64)
+            .read_exact_at(&mut b, off as u64)
             .map_err(|e| format!("weight file layer {l}: {e}"))?;
         Ok(b)
     }
 
-    /// The low-bit matrices of a block, row-major (codes, fp16 scales).
-    fn block_mats(&self, blk: &[u8]) -> Vec<WqMat> {
-        let (offs, _, _) = engine::block_offsets(&self.cfg, self.hdr.bits, self.hdr.gs);
+    /// The low-bit matrices of the block of layer l, row-major (codes, fp16 scales).
+    fn block_mats(&self, blk: &[u8], l: usize) -> Vec<WqMat> {
+        let lb = self.hdr.layer_bits(l);
+        let (offs, _, _) = engine::block_offsets(&self.cfg, lb, self.hdr.gs);
         (0..4)
             .map(|i| {
                 let (rows, k) = engine::block_matrix_dims(&self.cfg, i);
-                let bits = self.hdr.bits[i] as u32;
+                let bits = lb[i] as u32;
                 let nw = rows * k * bits as usize / 32;
                 let ns = rows * (k / self.hdr.gs);
                 let (qo, so) = offs[i];
@@ -136,9 +138,9 @@ impl Qft {
             .collect()
     }
 
-    fn student(&self, blk: &[u8], mats: &[WqMat]) -> R<Student> {
+    fn student(&self, blk: &[u8], mats: &[WqMat], l: usize) -> R<Student> {
         let dev = self.dev;
-        let (_, na, nf) = engine::block_offsets(&self.cfg, self.hdr.bits, self.hdr.gs);
+        let (_, na, nf) = engine::block_offsets(&self.cfg, self.hdr.layer_bits(l), self.hdr.gs);
         let d = self.cfg.d;
         let f32s = |o: usize| -> Vec<f32> { blk[o..o + 4 * d].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
         let mut ms = Vec::new();
@@ -254,8 +256,8 @@ impl Qft {
             Rc::new(dev.upload(&t.read()?)?)
         };
         let blk = self.read_block(l)?;
-        let mats = self.block_mats(&blk);
-        let sw = self.student(&blk, &mats)?;
+        let mats = self.block_mats(&blk, l);
+        let sw = self.student(&blk, &mats, l)?;
         let dy = Rc::new(dev.alloc(s * d)?);
         let mut tp = Tape::new(dev, true);
         let y = self.student_fwd(&mut tp, &cur, &sw, s)?;
@@ -319,7 +321,6 @@ impl Qft {
             xt.push(x);
         }
         let mut xs = xt.clone();
-        let (offs, na, nf) = engine::block_offsets(c, self.hdr.bits, self.hdr.gs);
         let opt = AdamW { wd: 0.0, eps: 1e-30, clip: 0.0, ..Default::default() };
         let gn = dev.zeros(1)?;
         let mut rng = Rng::new(7);
@@ -329,8 +330,9 @@ impl Qft {
             let tl = Instant::now();
             let tw = teacher(dev, &self.g, l)?;
             let mut blk = self.read_block(l)?;
-            let mats = self.block_mats(&blk);
-            let sw = self.student(&blk, &mats)?;
+            let mats = self.block_mats(&blk, l);
+            let sw = self.student(&blk, &mats, l)?;
+            let (offs, na, nf) = engine::block_offsets(c, self.hdr.layer_bits(l), self.hdr.gs);
             // targets: the teacher's next stream
             for x in xt.iter_mut() {
                 let mut tp = Tape::new(dev, false);
@@ -410,7 +412,7 @@ impl Qft {
                     blk[o_ + 4 * j..o_ + 4 * j + 4].copy_from_slice(&v.to_le_bytes());
                 }
             }
-            of.write_all_at(&blk, (engine::WQ_HEADER_BYTES + l * self.hdr.stride) as u64).map_err(|e| format!("{out}: {e}"))?;
+            of.write_all_at(&blk, self.hdr.layer_span(c, l).0 as u64).map_err(|e| format!("{out}: {e}"))?;
             eprintln!(
                 "layer {l:2}: error {:.4e} -> {:.4e} ({:+.1}%)  {:.1} s  [{:.1} min, device peak {:.2} GB]",
                 e0,

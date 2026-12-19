@@ -9,6 +9,20 @@ use fpt::llm::{
 use std::io::Write;
 
 /// `--name value` option
+/// A layer plan: one bit set (qkv, wo, gate/up, down) per layer, "3332,3333,..." or
+/// whitespace separated, given directly or as a file.
+fn parse_plan(spec: &str, n_layer: usize) -> Result<Vec<[u8; 4]>, String> {
+    let text = if std::path::Path::new(spec).is_file() { std::fs::read_to_string(spec).map_err(|e| format!("{spec}: {e}"))? } else { spec.to_string() };
+    let mut v = Vec::new();
+    for s in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        v.push(engine::parse_bit_set(s)?);
+    }
+    if v.len() != n_layer {
+        return Err(format!("plan: {} bit sets for {n_layer} layers", v.len()));
+    }
+    Ok(v)
+}
+
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str)
 }
@@ -461,7 +475,10 @@ fn run(args: &[String]) -> Result<(), String> {
             if qo.w_bits.iter().all(|&b| b == 0) {
                 return Err("--w <bits> needed".into());
             }
-            let co = LlmOptions { w_bits: [0; 4], w_rot: false, w_file: None, calib: group, lm: LmMode::Q4, pf: 256, max_ctx: ctx + 64, ..qo.clone() };
+            if qo.w_file.is_some() || !qo.w_plan.is_empty() || qo.w_alt.is_some() {
+                return Err("quantize starts from the GGUF weights (no --wq)".into());
+            }
+            let co = LlmOptions { w_bits: [0; 4], w_rot: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: group, lm: LmMode::Q4, pf: 256, max_ctx: ctx + 64, ..qo.clone() };
             let eng = LlmEngine::load(path, &co)?;
             // extra outputs from the same Hessians: --alt <bits>=<file> (all matrices at
             // that width; repeatable), for `wq-mix`
@@ -527,17 +544,27 @@ fn run(args: &[String]) -> Result<(), String> {
             })?;
             for ((mut f, hdr), o) in files.into_iter().zip(&outs) {
                 f.flush().map_err(|e| e.to_string())?;
-                eprintln!("wrote {o} ({:.2} GB of layer weights)", (hdr.stride * hdr.layers) as f64 / 1e9);
+                eprintln!("wrote {o} ({:.2} GB of layer weights)", hdr.layers_bytes(&cfg) as f64 / 1e9);
             }
         }
         "wq-mix" => {
             // fpt-llm wq-mix <gguf> --w 3,3,2,3 --out <file> <source files...>: a weight
             // file whose matrix i comes from a source with that many bits (sources from
-            // one `quantize --alt` run: same group size, rotation and codebooks)
-            let path = args.get(2).ok_or("usage: fpt-llm wq-mix <gguf> --w <bits> --out <file> <sources>")?;
+            // one `quantize --alt` run: same group size, rotation and codebooks).
+            // --plan <file or list>: one bit set per layer instead ("3332,3333,..."; an
+            // FPTQ2 file), e.g. from `wq-sens`
+            let path = args.get(2).ok_or("usage: fpt-llm wq-mix <gguf> --w <bits> | --plan <plan> --out <file> <sources>")?;
             let out = opt(&args, "--out").ok_or("--out <file>")?;
-            let target = engine_opts(&args, 2048, 0).w_bits;
+            let mut target = engine_opts(&args, 2048, 0).w_bits;
             let cfg = LlmConfig::from_gguf(&Gguf::open(path)?)?;
+            let plan: Vec<[u8; 4]> = match opt(&args, "--plan") {
+                Some(p) => {
+                    let v = parse_plan(p, cfg.n_layer)?;
+                    target = [0, 1, 2, 3].map(|i| v.iter().map(|s| s[i]).max().unwrap_or(0));
+                    v
+                }
+                None => Vec::new(),
+            };
             let mut srcs = Vec::new();
             let mut skip = false;
             for (i, a) in args.iter().enumerate().skip(3) {
@@ -552,15 +579,19 @@ fn run(args: &[String]) -> Result<(), String> {
                 let _ = i;
                 srcs.push(engine::open_wq(a)?);
             }
+            if srcs.iter().any(|(h, _)| !h.plan.is_empty()) {
+                return Err("sources must have one bit set for all layers (FPTQ1)".into());
+            }
             let h0 = srcs.first().ok_or("no source files")?.0.clone();
             if srcs.iter().any(|(h, _)| h.gs != h0.gs || h.rot != h0.rot || h.signs != h0.signs || h.uniform != h0.uniform) {
                 return Err("sources differ in group size, rotation or codebook".into());
             }
-            let hdr = WqHeader { bits: target, stride: 0, ..h0.clone() };
-            let hdr = WqHeader { stride: engine::layer_stride(&cfg, target, h0.gs), ..hdr };
+            let stride = if plan.is_empty() { engine::layer_stride(&cfg, target, h0.gs) } else { 0 };
+            let hdr = WqHeader { bits: target, plan: plan.clone(), stride, ..h0.clone() };
             let mut f = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?);
             f.write_all(&hdr.to_bytes()).map_err(|e| e.to_string())?;
-            for _ in 0..cfg.n_layer {
+            for l in 0..cfg.n_layer {
+                let lt = plan.get(l).copied().unwrap_or(target);
                 let mut blks = Vec::new();
                 for (h, fs) in srcs.iter_mut() {
                     let mut b = vec![0u8; h.stride];
@@ -568,10 +599,150 @@ fn run(args: &[String]) -> Result<(), String> {
                     blks.push((h.bits, b));
                 }
                 let refs: Vec<([u8; 4], &[u8])> = blks.iter().map(|(b, v)| (*b, v.as_slice())).collect();
-                f.write_all(&engine::mix_block(&cfg, h0.gs, target, &refs)?).map_err(|e| e.to_string())?;
+                f.write_all(&engine::mix_block(&cfg, h0.gs, lt, &refs)?).map_err(|e| e.to_string())?;
             }
             f.flush().map_err(|e| e.to_string())?;
-            eprintln!("wrote {out}: bits {target:?} ({:.2} GB of layer weights)", (hdr.stride * hdr.layers) as f64 / 1e9);
+            eprintln!("wrote {out}: bits {} ({:.4} GB of layer weights)", if plan.is_empty() { format!("{target:?}") } else { "per layer".to_string() }, hdr.layers_bytes(&cfg) as f64 / 1e9);
+        }
+        "wq-plan" => {
+            // fpt-llm wq-plan <gguf> <wq-sens tsv> --wq <file> --like <file> [--metric
+            // all|half]: a layer plan as small as the layer weights of --like (e.g. the
+            // uniform 3,3,3,2 file), choosing the matrices to store with fewer bits by
+            // the NLL increase per byte saved that wq-sens measured (greedy, then the
+            // costliest choices dropped while the size still fits)
+            let path = args.get(2).ok_or("usage: fpt-llm wq-plan <gguf> <tsv> --wq <file> --like <file>")?;
+            let tsv = std::fs::read_to_string(args.get(3).ok_or("tsv")?).map_err(|e| e.to_string())?;
+            let cfg = LlmConfig::from_gguf(&Gguf::open(path)?)?;
+            let o = engine_opts(&args, 2048, 0);
+            let main_bytes: usize = (0..cfg.n_layer).map(|l| engine::layer_stride(&cfg, o.layer_bits(l), o.w_gs)).sum();
+            let like = engine::read_wq_header(opt(&args, "--like").ok_or("--like <file>")?)?;
+            let need = main_bytes as i64 - like.layers_bytes(&cfg) as i64;
+            let col = if opt(&args, "--metric") == Some("half") { 6 } else { 5 };
+            // (layer, matrix, alt bits, bytes saved, dnll)
+            let mut items: Vec<(usize, usize, u8, i64, f64)> = Vec::new();
+            for line in tsv.lines().skip(1) {
+                let f: Vec<&str> = line.split('\t').collect();
+                let p = |i: usize| f.get(i).ok_or("short tsv line".to_string());
+                items.push((p(0)?.parse().map_err(|_| "layer")?, p(1)?.parse().map_err(|_| "matrix")?, p(3)?.parse().map_err(|_| "bits")?, p(4)?.parse().map_err(|_| "bytes")?, p(col)?.parse().map_err(|_| "dnll")?));
+            }
+            if need <= 0 {
+                return Err(format!("--wq is already within the size of --like ({need} bytes)"));
+            }
+            if let Some(it) = items.iter().find(|it| it.3 <= 0) {
+                return Err(format!("layer {} matrix {}: saves no bytes (were --wq and --alt of wq-sens swapped?)", it.0, it.1));
+            }
+            items.sort_by(|a, b| (a.4 / a.3 as f64).total_cmp(&(b.4 / b.3 as f64)));
+            let mut pick = Vec::new();
+            let mut saved = 0i64;
+            for it in &items {
+                if saved >= need {
+                    break;
+                }
+                saved += it.3;
+                pick.push(*it);
+            }
+            if saved < need {
+                return Err(format!("the scan saves at most {saved} bytes, {need} needed"));
+            }
+            // drop the costliest choices that are not needed for the size
+            pick.sort_by(|a, b| b.4.total_cmp(&a.4));
+            let mut keep = Vec::new();
+            for it in pick {
+                if saved - it.3 >= need && it.4 > 0.0 {
+                    saved -= it.3;
+                } else {
+                    keep.push(it);
+                }
+            }
+            let mut plan: Vec<[u8; 4]> = (0..cfg.n_layer).map(|l| o.layer_bits(l)).collect();
+            for &(l, i, b, _, _) in &keep {
+                plan[l][i] = b;
+            }
+            let pred: f64 = keep.iter().map(|it| it.4).sum();
+            let s: Vec<String> = plan.iter().map(|p| p.iter().map(|x| x.to_string()).collect()).collect();
+            eprintln!("{} matrices with fewer bits, {saved} bytes saved ({need} needed), predicted nll increase {pred:+.5} (sum of single swaps)", keep.len());
+            for i in 0..4 {
+                eprintln!("  matrix {i}: layers {:?}", keep.iter().filter(|it| it.1 == i).map(|it| it.0).collect::<std::collections::BTreeSet<_>>());
+            }
+            println!("{}", s.join(","));
+        }
+        "wq-sens" => {
+            // fpt-llm wq-sens <gguf> <text file> --wq <file> --alt <file> [--windows n]
+            // [--ctx n] [--out tsv]: what storing one matrix with the bits of the
+            // alternative weights (same quantize --alt run) costs.  For each (layer,
+            // matrix) whose bits differ, the matrix alone is switched and the mean NLL
+            // is measured on calibration windows from the end of the text (the windows
+            // `ppl` scores are at its start); the table lists the NLL increase and the
+            // bytes saved
+            let path = args.get(2).ok_or("usage: fpt-llm wq-sens <gguf> <text file> --wq <file> --alt <file>")?;
+            let text = std::fs::read_to_string(args.get(3).ok_or("text file")?).map_err(|e| e.to_string())?;
+            let ctx: usize = opt(&args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(2048);
+            let nwin: usize = opt(&args, "--windows").and_then(|s| s.parse().ok()).unwrap_or(8);
+            let alt = opt(&args, "--alt").ok_or("--alt <file>")?;
+            let tk = Tokenizer::from_gguf(&Gguf::open(path)?)?;
+            let toks = tk.encode(&text);
+            if toks.len() < nwin * ctx {
+                return Err("text too short for the windows".into());
+            }
+            let wins: Vec<Vec<u32>> = (0..nwin)
+                .map(|i| {
+                    let e = toks.len() - i * ctx;
+                    let mut w = toks[e - ctx..e].to_vec();
+                    w[0] = tk.bos;
+                    w
+                })
+                .collect();
+            let mut o = engine_opts(&args, ctx, 0);
+            o.lm = LmMode::Exact;
+            o.ppl = true;
+            o.max_ctx = ctx + 64;
+            o.w_alt = Some(alt.to_string());
+            let ah = engine::read_wq_header(alt)?;
+            let eng = LlmEngine::load(path, &o)?;
+            let cfg = eng.cfg.clone();
+            // mean NLL: all positions after the first, and the second halves (as `ppl`)
+            let score = || -> Result<(f64, f64), String> {
+                let (mut s, mut n, mut sh, mut nh) = (0f64, 0usize, 0f64, 0usize);
+                for w in &wins {
+                    for (p, &x) in eng.nll(w)?.iter().enumerate() {
+                        s += x as f64;
+                        n += 1;
+                        if p >= ctx / 2 {
+                            sh += x as f64;
+                            nh += 1;
+                        }
+                    }
+                }
+                Ok((s / n as f64, sh / nh as f64))
+            };
+            let t0 = std::time::Instant::now();
+            let (b_all, b_half) = score()?;
+            eprintln!("base: nll {b_all:.5} (second halves {b_half:.5}), {nwin} windows of {ctx} from the end, {:.1} s", t0.elapsed().as_secs_f64());
+            let mut rows = vec!["layer\tmatrix\tbits\talt_bits\tbytes_saved\tdnll_all\tdnll_half".to_string()];
+            const NAMES: [&str; 4] = ["qkv", "wo", "gate/up", "down"];
+            for l in 0..cfg.n_layer {
+                let lb = o.layer_bits(l);
+                for i in 0..4 {
+                    if lb[i] == ah.bits[i] {
+                        continue;
+                    }
+                    let mut nb = lb;
+                    nb[i] = ah.bits[i];
+                    let saved = engine::layer_stride(&cfg, lb, o.w_gs) as i64 - engine::layer_stride(&cfg, nb, o.w_gs) as i64;
+                    eng.use_alt(l, i, true)?;
+                    let (a, h) = score()?;
+                    eng.use_alt(l, i, false)?;
+                    eprintln!("[{:6.0} s] layer {l:2} {:<7} {}->{}: dnll {:+.5} (halves {:+.5}), {saved} bytes", t0.elapsed().as_secs_f64(), NAMES[i], lb[i], ah.bits[i], a - b_all, h - b_half);
+                    rows.push(format!("{l}\t{i}\t{}\t{}\t{saved}\t{:.6}\t{:.6}", lb[i], ah.bits[i], a - b_all, h - b_half));
+                }
+            }
+            // switching everything back must give the base again
+            let (a, _) = score()?;
+            eprintln!("check: nll {a:.5} after restoring (base {b_all:.5})");
+            if let Some(f) = opt(&args, "--out") {
+                std::fs::write(f, rows.join("\n") + "\n").map_err(|e| format!("{f}: {e}"))?;
+                eprintln!("wrote {f}");
+            }
         }
         "ppl" => {
             // fpt-llm ppl <gguf> <text file> [--ctx n] [--windows n] [--kv int8] [--dump file]
@@ -595,7 +766,33 @@ fn run(args: &[String]) -> Result<(), String> {
                     o.ms.push(m);
                 }
             }
+            // --alt <file> --alt-plan <plan>: the matrices whose plan bits are the
+            // alternative weights' bits come from that file (a plan evaluated without
+            // writing its weight file; see wq-sens)
+            match (opt(&args, "--alt"), opt(&args, "--alt-plan")) {
+                (Some(a), Some(_)) => o.w_alt = Some(a.to_string()),
+                (None, None) => {}
+                _ => return Err("--alt and --alt-plan go together".into()),
+            }
             let eng = LlmEngine::load(path, &o)?;
+            if let Some(p) = opt(&args, "--alt-plan") {
+                let ab = engine::read_wq_header(o.w_alt.as_deref().ok_or("--alt-plan needs --alt")?)?.bits;
+                let plan = parse_plan(p, eng.cfg.n_layer)?;
+                let mut n = 0;
+                for (l, s) in plan.iter().enumerate() {
+                    let lb = o.layer_bits(l);
+                    for i in 0..4 {
+                        if s[i] != lb[i] {
+                            if s[i] != ab[i] {
+                                return Err(format!("plan layer {l}: {s:?} needs bits the weights do not have"));
+                            }
+                            eng.use_alt(l, i, true)?;
+                            n += 1;
+                        }
+                    }
+                }
+                eprintln!("{n} matrices from {}", o.w_alt.as_deref().unwrap_or(""));
+            }
             if let Some(nc) = opt(&args, "--kv-center").and_then(|t| t.parse::<usize>().ok()) {
                 // offsets from the end of the text (disjoint from the scored windows)
                 let mut cal = Vec::new();

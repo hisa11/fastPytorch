@@ -66,6 +66,8 @@ impl SpecDecoder {
             w_rot: false,
             w_signs: false,
             w_file: None,
+            w_plan: Vec::new(),
+            w_alt: None,
             calib: 0,
             w_damp: 0.01,
             lm_bits: 0,

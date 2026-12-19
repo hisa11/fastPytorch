@@ -15,7 +15,27 @@ pub const LLM_SRC: &str = r#"
 typedef unsigned char u8;
 typedef unsigned long long u64;
 #define FULLMASK 0xffffffffu
-#define WL(layer, off) ((const u8*)(W_BASE + (u64)(layer) * LSTRIDE + (u64)(off)))
+// Layer weights: codes (WQS), scales (WSD) and bit width (WBITS) of matrix i (0 qkv,
+// 1 wo, 2 gate/up, 3 down; a literal) of a layer, and its norms.  WT_UNIFORM: every
+// block has one layout (stride LSTRIDE, offsets WOFF_*, bits WB0..3); otherwise a
+// table of u64 at WTAB: codes [NLAYER][4], scales [NLAYER][4], bits [NLAYER][4],
+// attention norms [NLAYER], ffn norms [NLAYER] (absolute addresses), which the host
+// may rewrite between steps (LlmEngine::use_alt).
+#if WT_UNIFORM
+#define WLB(layer, off) ((const u8*)(W_BASE + (u64)(layer) * LSTRIDE + (u64)(off)))
+#define WQS(layer, i) WLB(layer, WOFF_QS##i)
+#define WSD(layer, i) WLB(layer, WOFF_D##i)
+#define WBITS(layer, i) WB##i
+#define WNA(layer) ((const float*)WLB(layer, WOFF_NA))
+#define WNF(layer) ((const float*)WLB(layer, WOFF_NF))
+#else
+#define WTE(k) __ldg((const unsigned long long*)WTAB + (k))
+#define WQS(layer, i) ((const u8*)WTE((layer) * 4 + (i)))
+#define WSD(layer, i) ((const u8*)WTE((NLAYER + (layer)) * 4 + (i)))
+#define WBITS(layer, i) ((int)WTE((2 * NLAYER + (layer)) * 4 + (i)))
+#define WNA(layer) ((const float*)WTE(12 * NLAYER + (layer)))
+#define WNF(layer) ((const float*)WTE(13 * NLAYER + (layer)))
+#endif
 // device state block: [0] position, [1] tokens output, [2] prompt length,
 // [3] exact re-scores done by the two-stage output head (statistic), [4] tau (float)
 #define ST_I(i) (((int*)ST)[i])
@@ -256,11 +276,18 @@ FI void wq_frags(const u32* w, const CbT& tab, u32 (&a)[4][4]) {
     cb_h2(tab, xs[f] >> 16, a[f][2], a[f][3]);
   }
 }
+// The reduction buffer of w4_mma, one per token count M: instantiations for several
+// bit widths in one kernel share it.
+template <int M>
+FI float (&w4_red())[8][32 * M] {
+  __shared__ float red[8][32 * M];
+  return red;
+}
 template <int K, int M, int WB = 0>
 FI const float* w4_mma(const u8* __restrict__ wq, const u8* __restrict__ ws, const h16* __restrict__ xh, int rg) {
   constexpr int NT = (M + 7) / 8, NB = K / 32, SG = WB ? WSG : 1;
   static_assert(K % 256 == 0 && (NB % SG) == 0, "K must be a multiple of 256 and of the scale group");
-  __shared__ float red[8][32 * M];
+  float(&red)[8][32 * M] = w4_red<M>();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   float acc[2][NT][4];
 #pragma unroll
@@ -411,7 +438,7 @@ FI void embed_body() {
 // token of a prefill chunk).
 template <int M>
 FI void rms_body(int which, int src) {
-  const float* g = which < 0 ? (const float*)OUT_NORM : (const float*)WL(which >> 1, (which & 1) ? OFF_NF : OFF_NA);
+  const float* g = which < 0 ? (const float*)OUT_NORM : (which & 1) ? WNF(which >> 1) : WNA(which >> 1);
   // src == -2: the last token of a partial prefill chunk
   if (src == -2) src = PROMPT_LEFT - 1;
   const int m = src >= 0 ? src : (int)blockIdx.x;
@@ -555,9 +582,29 @@ FI void epi_swiglu(const float* tile, int R, int TS, int TM, int r0, int t0) {
   }
 }
 
+// Bit width dispatch for matrix i of a layer: SET has bit b when some layer stores
+// that matrix with b bits (bit 0: Q4_0).  One instantiation per width present; with
+// several, the width is read at run time (uniform over the grid: no divergence).
+template <int SET>
+struct WLast {
+  static constexpr int v = (SET & 1) ? 0 : (SET & 4) ? 2 : 3;
+};
+template <int K, int M, int SET>
+FI const float* w4_mma_l(const u8* __restrict__ wq, const u8* __restrict__ ws, int b, const h16* __restrict__ xh, int rg) {
+  constexpr int L = WLast<SET>::v;
+  if constexpr ((SET & 8) != 0 && L != 3) {
+    if (b == 3) return w4_mma<K, M, 3>(wq, ws, xh, rg);
+  }
+  if constexpr ((SET & 4) != 0 && L != 2) {
+    if (b == 2) return w4_mma<K, M, 2>(wq, ws, xh, rg);
+  }
+  return w4_mma<K, M, L>(wq, ws, xh, rg);
+}
+#define W4_MMA(K, M, layer, i, xh, rg) w4_mma_l<K, M, WSET##i>(WQS(layer, i), WSD(layer, i), WBITS(layer, i), xh, rg)
+
 template <int M, bool BAT = false>
 FI void qkv_body(int layer) {
-  const float* tile = w4_mma<D, M, WB_QKV>(WL(layer, OFF_QKV_QS), WL(layer, OFF_QKV_D), (const h16*)XH, blockIdx.x);
+  const float* tile = W4_MMA(D, M, layer, 0, (const h16*)XH, blockIdx.x);
   epi_qkv(tile, 32, M, M, blockIdx.x * 32, 0, layer, BAT);
 }
 
@@ -1179,21 +1226,21 @@ FI void battn_body(int layer) {
 // output projection + residual
 template <int M>
 FI void wo_body(int layer) {
-  const float* tile = w4_mma<NQ, M, WB_WO>(WL(layer, OFF_WO_QS), WL(layer, OFF_WO_D), (const h16*)AOH, blockIdx.x);
+  const float* tile = W4_MMA(NQ, M, layer, 1, (const h16*)AOH, blockIdx.x);
   epi_resid(tile, 32, M, M, blockIdx.x * 32, 0);
 }
 
 // interleaved gate/up projection + SwiGLU
 template <int M>
 FI void gu_body(int layer) {
-  const float* tile = w4_mma<D, M, WB_GU>(WL(layer, OFF_GU_QS), WL(layer, OFF_GU_D), (const h16*)XH, blockIdx.x);
+  const float* tile = W4_MMA(D, M, layer, 2, (const h16*)XH, blockIdx.x);
   epi_swiglu(tile, 32, M, M, blockIdx.x * 32, 0);
 }
 
 // down projection + residual
 template <int M>
 FI void dn_body(int layer) {
-  const float* tile = w4_mma<FFN, M, WB_DN>(WL(layer, OFF_DN_QS), WL(layer, OFF_DN_D), (const h16*)HBH, blockIdx.x);
+  const float* tile = W4_MMA(FFN, M, layer, 3, (const h16*)HBH, blockIdx.x);
   epi_resid(tile, 32, M, M, blockIdx.x * 32, 0);
 }
 
@@ -1331,6 +1378,21 @@ FI void lmr_body() {
 #define PF_TS 65
 #define PF_SMEM (128 * PF_TS * 4)
 template <int K, int WB = 0>
+FI void w4_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const h16* __restrict__ xh, int ntok, u8* sm);
+// w4_gemm for matrix i of a layer (bit width dispatch as w4_mma_l)
+template <int K, int SET>
+FI void w4_gemm_l(const u8* __restrict__ wq, const u8* __restrict__ ws, int b, const h16* __restrict__ xh, int ntok, u8* sm) {
+  constexpr int L = WLast<SET>::v;
+  if constexpr ((SET & 8) != 0 && L != 3) {
+    if (b == 3) return w4_gemm<K, 3>(wq, ws, xh, ntok, sm);
+  }
+  if constexpr ((SET & 4) != 0 && L != 2) {
+    if (b == 2) return w4_gemm<K, 2>(wq, ws, xh, ntok, sm);
+  }
+  w4_gemm<K, L>(wq, ws, xh, ntok, sm);
+}
+#define W4_GEMM(K, layer, i, xh, nt, sm) w4_gemm_l<K, WSET##i>(WQS(layer, i), WSD(layer, i), WBITS(layer, i), xh, nt, sm)
+template <int K, int WB>
 FI void w4_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const h16* __restrict__ xh, int ntok, u8* sm) {
   constexpr int NB = K / 32, SG = WB ? WSG : 1, RGB = WB ? WB * 128 : 512, NW16 = 4 * RGB / 16;
   static_assert(PF_STAGES * 6400 <= PF_SMEM, "smem");
@@ -1851,28 +1913,28 @@ extern "C" __global__ void __launch_bounds__(256) k_pqkv(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
-  w4_gemm<D, WB_QKV>(WL(layer, OFF_QKV_QS), WL(layer, OFF_QKV_D), (const h16*)XH, nt, sm);
+  W4_GEMM(D, layer, 0, (const h16*)XH, nt, sm);
   epi_qkv((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0, layer, false);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pwo(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
-  w4_gemm<NQ, WB_WO>(WL(layer, OFF_WO_QS), WL(layer, OFF_WO_D), (const h16*)AOH, nt, sm);
+  W4_GEMM(NQ, layer, 1, (const h16*)AOH, nt, sm);
   epi_resid((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pgu(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
-  w4_gemm<D, WB_GU>(WL(layer, OFF_GU_QS), WL(layer, OFF_GU_D), (const h16*)XH, nt, sm);
+  W4_GEMM(D, layer, 2, (const h16*)XH, nt, sm);
   epi_swiglu((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(256) k_pdn(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
   if (t0 >= nt) return;
-  w4_gemm<FFN, WB_DN>(WL(layer, OFF_DN_QS), WL(layer, OFF_DN_D), (const h16*)HBH, nt, sm);
+  W4_GEMM(FFN, layer, 3, (const h16*)HBH, nt, sm);
   epi_resid((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
 extern "C" __global__ void __launch_bounds__(G * 32) k_pattn(int layer, int dyn) { attn_pf_body(layer, pf_ntok(dyn)); }

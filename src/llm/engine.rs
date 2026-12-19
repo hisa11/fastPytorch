@@ -94,6 +94,13 @@ pub struct LlmOptions {
     /// layer blocks read from a file written by `fpt-llm quantize` (its header sets
     /// w_bits, w_gs, w_uniform, w_rot; see `read_wq_header`)
     pub w_file: Option<String>,
+    /// bit sets of the layers, one per layer (empty: `w_bits` for every layer); from
+    /// an FPTQ2 file's header (`fpt-llm wq-mix --plan`)
+    pub w_plan: Vec<[u8; 4]>,
+    /// a second weight file (one bit set for all layers; the same group size, rotation
+    /// and codebooks), uploaded as well: `LlmEngine::use_alt` switches single matrices
+    /// to it between steps (sensitivity scans, `fpt-llm wq-sens`)
+    pub w_alt: Option<String>,
     /// Hessian accumulation (GPTQ calibration) for this many layers at a time; 0: off
     pub calib: usize,
     /// GPTQ damping (times the mean Hessian diagonal)
@@ -116,7 +123,7 @@ pub struct LlmOptions {
 
 impl Default for LlmOptions {
     fn default() -> Self {
-        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false }
+        LlmOptions { max_ctx: 8192, nlog: 0, lm: LmMode::TwoStage, tau: 2.0, ms: vec![1, 2, 4, 8, 16], spec: None, pf: 256, kv8: false, kv_bits: 8, kv_rot: false, kv_cb: [0, 0], kv_group: 32, kv_sink: 0, kv_center: false, kv_qscale: false, kv_window: 0, kv_pack: false, w_bits: [0; 4], w_gs: 128, w_uniform: false, w_rot: false, w_signs: false, w_file: None, w_plan: Vec::new(), w_alt: None, calib: 0, w_damp: 0.01, lm_bits: 0, slots: 1, interleave: 1, no_pfx: false, ppl: false }
     }
 }
 
@@ -127,6 +134,7 @@ const ST_TOKS: u64 = 64;
 /// start of the batched-decoding slot table in the state block (kept across `begin`)
 const ST_BS: usize = 1600;
 
+#[derive(Clone, Debug)]
 struct WOffs {
     qkv_qs: usize,
     qkv_d: usize,
@@ -170,6 +178,43 @@ impl WOffs {
         let na = take(c.d * 4);
         let nf = take(c.d * 4);
         WOffs { qkv_qs, qkv_d, wo_qs, wo_d, gu_qs, gu_d, dn_qs, dn_d, na, nf, stride: o }
+    }
+}
+
+/// One bit set of a layer plan, four digits 0, 2 or 3 (qkv, wo, gate/up, down; 0 =
+/// Q4_0), e.g. "3332".
+pub fn parse_bit_set(s: &str) -> Result<[u8; 4], String> {
+    let b: Vec<u8> = s.bytes().map(|c| match c {
+        b'0' | b'2' | b'3' => Ok(c - b'0'),
+        _ => Err(format!("bit set {s}: digits 0, 2 or 3")),
+    }).collect::<Result<_, _>>()?;
+    b.try_into().map_err(|_| format!("bit set {s}: four digits (qkv, wo, gate/up, down)"))
+}
+
+impl LlmOptions {
+    /// Bit set (qkv, wo, gate/up, down) of layer l.
+    pub fn layer_bits(&self, l: usize) -> [u8; 4] {
+        self.w_plan.get(l).copied().unwrap_or(self.w_bits)
+    }
+}
+
+/// Layer blocks back to back, each laid out (`WOffs`) for its own bit set.
+struct Layout {
+    offs: Vec<WOffs>,
+    base: Vec<usize>,
+    total: usize,
+}
+
+impl Layout {
+    fn new(c: &LlmConfig, sets: &[[u8; 4]], gs: usize) -> Layout {
+        let offs: Vec<WOffs> = sets.iter().map(|b| WOffs::new(c, *b, gs)).collect();
+        let mut base = Vec::with_capacity(offs.len());
+        let mut total = 0;
+        for o in &offs {
+            base.push(total);
+            total += o.stride;
+        }
+        Layout { offs, base, total }
     }
 }
 
@@ -400,10 +445,14 @@ pub fn layer_stride(cfg: &LlmConfig, bits: [u8; 4], gs: usize) -> usize {
 }
 
 /// Header of a quantised weight file (`fpt-llm quantize`): one text line in the first
-/// 4096 bytes, then the layer blocks (stride bytes each) in order.
+/// 4096 bytes, then the layer blocks in order.  FPTQ1: every layer has the bit set
+/// `bits` (blocks of `stride` bytes); FPTQ2 (`fpt-llm wq-mix --plan`): layer l has the
+/// bit set `plan[l]`, each block laid out for its own set (`layer_span`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct WqHeader {
     pub bits: [u8; 4],
+    /// per-layer bit sets (FPTQ2); empty for FPTQ1
+    pub plan: Vec<[u8; 4]>,
     pub gs: usize,
     pub uniform: bool,
     pub rot: bool,
@@ -415,17 +464,42 @@ const WQ_HDR: usize = 4096;
 
 impl WqHeader {
     pub fn for_opts(cfg: &LlmConfig, opts: &LlmOptions) -> WqHeader {
-        WqHeader { bits: opts.w_bits, gs: opts.w_gs, uniform: opts.w_uniform, rot: opts.w_rot, signs: opts.w_signs, stride: WOffs::new(cfg, opts.w_bits, opts.w_gs).stride, layers: cfg.n_layer }
+        let plan = opts.w_plan.clone();
+        let stride = if plan.is_empty() { WOffs::new(cfg, opts.w_bits, opts.w_gs).stride } else { 0 };
+        WqHeader { bits: opts.w_bits, plan, gs: opts.w_gs, uniform: opts.w_uniform, rot: opts.w_rot, signs: opts.w_signs, stride, layers: cfg.n_layer }
     }
     pub fn to_bytes(&self) -> Vec<u8> {
         let b = self.bits;
+        let plan = if self.plan.is_empty() {
+            String::new()
+        } else {
+            format!(" plan={}", self.plan.iter().map(|s| s.iter().map(|x| x.to_string()).collect::<String>()).collect::<Vec<_>>().join(","))
+        };
         let line = format!(
-            "FPTQ1 bits={},{},{},{} gs={} uniform={} rot={} signs={} stride={} layers={}\n",
+            "FPTQ{} bits={},{},{},{}{plan} gs={} uniform={} rot={} signs={} stride={} layers={}\n",
+            if self.plan.is_empty() { 1 } else { 2 },
             b[0], b[1], b[2], b[3], self.gs, self.uniform as u8, self.rot as u8, self.signs as u8, self.stride, self.layers
         );
+        assert!(line.len() < WQ_HDR, "weight file header too long");
         let mut v = line.into_bytes();
         v.resize(WQ_HDR, 0);
         v
+    }
+    /// Bit set of layer l.
+    pub fn layer_bits(&self, l: usize) -> [u8; 4] {
+        self.plan.get(l).copied().unwrap_or(self.bits)
+    }
+    /// (file offset, bytes) of the block of layer l.
+    pub fn layer_span(&self, cfg: &LlmConfig, l: usize) -> (usize, usize) {
+        if self.plan.is_empty() {
+            return (WQ_HDR + l * self.stride, self.stride);
+        }
+        let lay = Layout::new(cfg, &self.plan, self.gs);
+        (WQ_HDR + lay.base[l], lay.offs[l].stride)
+    }
+    /// Bytes of all layer blocks.
+    pub fn layers_bytes(&self, cfg: &LlmConfig) -> usize {
+        if self.plan.is_empty() { self.stride * self.layers } else { Layout::new(cfg, &self.plan, self.gs).total }
     }
     /// Sets the weight options an engine needs for this file.
     pub fn apply(&self, opts: &mut LlmOptions, path: &str) {
@@ -434,6 +508,7 @@ impl WqHeader {
         opts.w_uniform = self.uniform;
         opts.w_rot = self.rot;
         opts.w_signs = self.signs;
+        opts.w_plan = self.plan.clone();
         opts.w_file = Some(path.to_string());
     }
 }
@@ -448,10 +523,12 @@ pub fn open_wq(path: &str) -> Result<(WqHeader, std::fs::File), String> {
     std::io::Read::read_exact(&mut f, &mut b).map_err(|e| format!("{path}: {e}"))?;
     let line = String::from_utf8_lossy(&b[..b.iter().position(|&c| c == b'\n').unwrap_or(0)]).to_string();
     let mut it = line.split_whitespace();
-    if it.next() != Some("FPTQ1") {
-        return Err(format!("{path}: not a quantised weight file"));
-    }
-    let mut h = WqHeader { bits: [0; 4], gs: 0, uniform: false, rot: false, signs: false, stride: 0, layers: 0 };
+    let v2 = match it.next() {
+        Some("FPTQ1") => false,
+        Some("FPTQ2") => true,
+        _ => return Err(format!("{path}: not a quantised weight file")),
+    };
+    let mut h = WqHeader { bits: [0; 4], plan: Vec::new(), gs: 0, uniform: false, rot: false, signs: false, stride: 0, layers: 0 };
     for kv in it {
         let (k, v) = kv.split_once('=').ok_or("bad header")?;
         let num = |v: &str| v.parse::<usize>().map_err(|e| format!("header {k}: {e}"));
@@ -459,6 +536,11 @@ pub fn open_wq(path: &str) -> Result<(WqHeader, std::fs::File), String> {
             "bits" => {
                 let v: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 h.bits = v.try_into().map_err(|_| "header bits")?;
+            }
+            "plan" => {
+                for s in v.split(',') {
+                    h.plan.push(parse_bit_set(s).map_err(|e| format!("{path}: header plan: {e}"))?);
+                }
             }
             "gs" => h.gs = num(v)?,
             "uniform" => h.uniform = num(v)? != 0,
@@ -468,6 +550,12 @@ pub fn open_wq(path: &str) -> Result<(WqHeader, std::fs::File), String> {
             "layers" => h.layers = num(v)?,
             _ => {}
         }
+    }
+    if v2 != !h.plan.is_empty() || v2 && h.plan.len() != h.layers {
+        return Err(format!("{path}: bad layer plan in the header"));
+    }
+    if h.gs == 0 || h.layers == 0 || h.bits.iter().any(|&b| b != 0 && b != 2 && b != 3) {
+        return Err(format!("{path}: bad header (group size, layers or bits)"));
     }
     Ok((h, f))
 }
@@ -540,6 +628,14 @@ pub struct LlmEngine {
     logits: CUdeviceptr,
     /// Hessian sums of `calib` layers (0: none)
     hacc: CUdeviceptr,
+    /// (offset in wbuf, layout) of each layer block, the bit sets, the address table
+    /// of the kernels (WTAB; unused when every layer has one layout)
+    wlay: Vec<(usize, WOffs)>,
+    wsets: Vec<[u8; 4]>,
+    wtab: CUdeviceptr,
+    /// alternative weights (`w_alt`): device copy, its bit set and block layout
+    abuf: CUdeviceptr,
+    alt: Option<([u8; 4], WOffs)>,
     pub weight_bytes: usize,
     pub kv_bytes: usize,
     /// all device allocations: weights + runtime buffers (cache, activations) +
@@ -624,10 +720,30 @@ impl LlmEngine {
         if cfg.n_head % cfg.n_kv != 0 || cfg.n_head / cfg.n_kv > 8 {
             return Err("unsupported GQA grouping".into());
         }
-        if opts.w_bits.iter().any(|&b| b != 0 && b != 2 && b != 3) || (opts.w_bits.iter().any(|&b| b > 0) && (opts.w_gs % 32 != 0 || cfg.d % opts.w_gs != 0 || cfg.ffn % opts.w_gs != 0 || cfg.nq() % opts.w_gs != 0)) {
+        if !opts.w_plan.is_empty() && (opts.w_plan.len() != cfg.n_layer || opts.w_file.is_none()) {
+            return Err(format!("a layer plan needs one bit set per layer ({}) and a weight file", cfg.n_layer));
+        }
+        let sets: Vec<[u8; 4]> = (0..cfg.n_layer).map(|l| opts.layer_bits(l)).collect();
+        // the alternative weight file (`use_alt`)
+        let alt = match &opts.w_alt {
+            Some(p) => {
+                let (h, f) = open_wq(p)?;
+                if !h.plan.is_empty() || h.layers != cfg.n_layer || h.gs != opts.w_gs || h.uniform != opts.w_uniform || h.rot != opts.w_rot || h.signs != opts.w_signs {
+                    return Err(format!("{p}: alternative weights need one bit set and the options of the main weights"));
+                }
+                Some((h, f))
+            }
+            None => None,
+        };
+        let all_bits: Vec<u8> = sets.iter().chain(alt.iter().map(|(h, _)| &h.bits)).flatten().copied().collect();
+        if all_bits.iter().any(|&b| b != 0 && b != 2 && b != 3) || (all_bits.iter().any(|&b| b > 0) && (opts.w_gs % 32 != 0 || cfg.d % opts.w_gs != 0 || cfg.ffn % opts.w_gs != 0 || cfg.nq() % opts.w_gs != 0)) {
             return Err(format!("weight bits {:?} (0, 2, 3) / scale group {} (a multiple of 32 dividing the dims)", opts.w_bits, opts.w_gs));
         }
-        let wo = WOffs::new(&cfg, opts.w_bits, opts.w_gs);
+        let lay = Layout::new(&cfg, &sets, opts.w_gs);
+        let wo = &lay.offs[0];
+        // one layout for every layer: addresses are compile-time arithmetic; otherwise
+        // the kernels read them (and the bit widths) from a table (WTAB)
+        let wt_uniform = alt.is_none() && sets.iter().all(|s| *s == sets[0]);
         let (d, v) = (cfg.d, cfg.vocab);
         // ---- output layer + embedding placement ----
         let lm_mode = if cfg.tied_output { LmMode::Q4 } else { opts.lm };
@@ -638,7 +754,7 @@ impl LlmEngine {
         }
         let lm_qsb = if lmb > 0 { v * d * lmb / 8 } else { v * d / 2 };
         let lm_bytes = if lm_q4 { al(lm_qsb) + al(if lmb > 0 { v * (d / opts.w_gs) * 2 } else { v * d / 32 * 2 }) } else { al(v * d * 2) };
-        let layers_bytes = wo.stride * cfg.n_layer;
+        let layers_bytes = lay.total;
         let out_norm_off = layers_bytes;
         let lm_off = out_norm_off + al(d * 4);
         let weight_bytes = lm_off + lm_bytes;
@@ -654,6 +770,7 @@ impl LlmEngine {
             a
         };
         let o_st = take(ST_BYTES);
+        let o_wtab = take(cfg.n_layer * 14 * 8);
         let pf = if opts.pf > 0 && (nq + 2 * nkv) % 128 == 0 && d % 128 == 0 && ffn % 128 == 0 && nq % 256 == 0 {
             opts.pf.div_ceil(64) * 64
         } else {
@@ -774,6 +891,11 @@ impl LlmEngine {
             ksum: rbuf + o_ksum as u64,
             kscl: rbuf + o_kscl as u64,
             hacc,
+            wlay: Vec::new(),
+            wsets: Vec::new(),
+            wtab: 0,
+            abuf: 0,
+            alt: None,
             device_bytes: weight_bytes + rbytes + if opts.calib > 0 { opts.calib * hess_len(&cfg) * 4 } else { 0 },
             host_bytes: 0,
             load_ms: 0.0,
@@ -785,7 +907,7 @@ impl LlmEngine {
         let mut wfile = match &opts.w_file {
             Some(p) => {
                 let (hdr, f) = open_wq(p)?;
-                if hdr.stride != wo.stride || hdr.layers != cfg.n_layer || hdr.bits != opts.w_bits || hdr.gs != opts.w_gs || hdr.uniform != opts.w_uniform || hdr.rot != opts.w_rot || hdr.signs != opts.w_signs {
+                if hdr.layers_bytes(&cfg) != lay.total || hdr.layers != cfg.n_layer || hdr.bits != opts.w_bits || hdr.plan != opts.w_plan || hdr.gs != opts.w_gs || hdr.uniform != opts.w_uniform || hdr.rot != opts.w_rot || hdr.signs != opts.w_signs {
                     return Err(format!("{p}: quantised for other options (set them from its header)"));
                 }
                 Some(f)
@@ -795,13 +917,44 @@ impl LlmEngine {
         for l in 0..cfg.n_layer {
             let blk = match wfile.as_mut() {
                 Some(f) => {
-                    let mut b = vec![0u8; wo.stride];
+                    let mut b = vec![0u8; lay.offs[l].stride];
                     std::io::Read::read_exact(f, &mut b).map_err(|e| format!("weight file: {e}"))?;
                     b
                 }
                 None => layer_block(&g, &cfg, opts, l, None)?,
             };
-            upload(cu, wbuf + (l * wo.stride) as u64, &blk)?;
+            upload(cu, wbuf + lay.base[l] as u64, &blk)?;
+        }
+        if let Some((h, mut f)) = alt {
+            let ao = WOffs::new(&cfg, h.bits, h.gs);
+            ck(cu, unsafe { (cu.cuMemAlloc_v2)(&mut eng.abuf, ao.stride * cfg.n_layer) }, "cuMemAlloc(alternative weights)")?;
+            eng.device_bytes += ao.stride * cfg.n_layer;
+            for l in 0..cfg.n_layer {
+                let mut b = vec![0u8; ao.stride];
+                std::io::Read::read_exact(&mut f, &mut b).map_err(|e| format!("alternative weight file: {e}"))?;
+                upload(cu, eng.abuf + (l * ao.stride) as u64, &b)?;
+            }
+            eng.alt = Some((h.bits, ao));
+        }
+        eng.wlay = lay.offs.iter().zip(&lay.base).map(|(o, &b)| (b, o.clone())).collect();
+        eng.wsets = sets.clone();
+        eng.wtab = rbuf + o_wtab as u64;
+        // the kernels' table (WTAB): every matrix from the main weights, the norms
+        {
+            let nl = cfg.n_layer;
+            let mut t = vec![0u64; 14 * nl];
+            for (l, (b, o)) in eng.wlay.iter().enumerate() {
+                let base = wbuf + *b as u64;
+                for i in 0..4 {
+                    let (q, s) = o.mat(i);
+                    t[l * 4 + i] = base + q as u64;
+                    t[(nl + l) * 4 + i] = base + s as u64;
+                    t[(2 * nl + l) * 4 + i] = sets[l][i] as u64;
+                }
+                t[12 * nl + l] = base + o.na as u64;
+                t[13 * nl + l] = base + o.nf as u64;
+            }
+            upload(cu, eng.wtab, as_bytes(&t))?;
         }
         let onorm = model::load_f32(&g, g.need("output_norm.weight")?)?;
         upload(cu, wbuf + out_norm_off as u64, as_bytes(&onorm))?;
@@ -868,6 +1021,8 @@ impl LlmEngine {
         let t1 = Instant::now();
         let mut src = String::from("#define FP16 1\n");
         src += PRELUDE;
+        // bit widths present for matrix i (bit b: b bits, bit 0: Q4_0)
+        let wset = |i: usize| -> u32 { sets.iter().map(|s| s[i]).chain(eng.alt.iter().map(|a| a.0[i])).fold(0, |m, b| m | 1 << b) };
         let cb3 = model::cb_tables(&model::wq_codebook(3, opts.w_uniform));
         let cb2 = model::cb_tables(&model::wq_codebook(2, opts.w_uniform));
         let defs: Vec<(&str, String)> = vec![
@@ -885,17 +1040,20 @@ impl LlmEngine {
             ("EPS", format!("{:e}f", cfg.eps)),
             ("QSCALE", format!("{:.9e}f", std::f64::consts::LOG2_E / (cfg.hd as f64).sqrt())),
             ("W_BASE", format!("0x{wbuf:x}ull")),
+            ("WT_UNIFORM", (wt_uniform as u8).to_string()),
+            ("WTAB", format!("0x{:x}ull", rbuf + o_wtab as u64)),
+            ("NLAYER", cfg.n_layer.to_string()),
             ("LSTRIDE", format!("{}ull", wo.stride)),
-            ("OFF_QKV_QS", wo.qkv_qs.to_string()),
-            ("OFF_QKV_D", wo.qkv_d.to_string()),
-            ("OFF_WO_QS", wo.wo_qs.to_string()),
-            ("OFF_WO_D", wo.wo_d.to_string()),
-            ("OFF_GU_QS", wo.gu_qs.to_string()),
-            ("OFF_GU_D", wo.gu_d.to_string()),
-            ("OFF_DN_QS", wo.dn_qs.to_string()),
-            ("OFF_DN_D", wo.dn_d.to_string()),
-            ("OFF_NA", wo.na.to_string()),
-            ("OFF_NF", wo.nf.to_string()),
+            ("WOFF_QS0", wo.qkv_qs.to_string()),
+            ("WOFF_D0", wo.qkv_d.to_string()),
+            ("WOFF_QS1", wo.wo_qs.to_string()),
+            ("WOFF_D1", wo.wo_d.to_string()),
+            ("WOFF_QS2", wo.gu_qs.to_string()),
+            ("WOFF_D2", wo.gu_d.to_string()),
+            ("WOFF_QS3", wo.dn_qs.to_string()),
+            ("WOFF_D3", wo.dn_d.to_string()),
+            ("WOFF_NA", wo.na.to_string()),
+            ("WOFF_NF", wo.nf.to_string()),
             ("OUT_NORM", format!("0x{:x}ull", wbuf + out_norm_off as u64)),
             ("LM_MODE", (match lm_mode { LmMode::Exact => 0, LmMode::Q4 => 1, LmMode::TwoStage => 2 }).to_string()),
             ("LM_W", format!("0x{lm_w:x}ull")),
@@ -935,12 +1093,16 @@ impl LlmEngine {
             ("WSIGN", (opts.w_signs as u8).to_string()),
             ("HACC", format!("0x{hacc:x}ull")),
             ("NCAL", opts.calib.to_string()),
-            ("WQ", ((opts.w_bits.iter().any(|&b| b > 0) || lmb > 0) as u8).to_string()),
+            ("WQ", ((all_bits.iter().any(|&b| b > 0) || lmb > 0) as u8).to_string()),
             ("LM_WB", lmb.to_string()),
-            ("WB_QKV", opts.w_bits[0].to_string()),
-            ("WB_WO", opts.w_bits[1].to_string()),
-            ("WB_GU", opts.w_bits[2].to_string()),
-            ("WB_DN", opts.w_bits[3].to_string()),
+            ("WB0", sets[0][0].to_string()),
+            ("WB1", sets[0][1].to_string()),
+            ("WB2", sets[0][2].to_string()),
+            ("WB3", sets[0][3].to_string()),
+            ("WSET0", wset(0).to_string()),
+            ("WSET1", wset(1).to_string()),
+            ("WSET2", wset(2).to_string()),
+            ("WSET3", wset(3).to_string()),
             ("WGS", opts.w_gs.to_string()),
             ("WCB3_L0", format!("0x{:08x}u", cb3[0])),
             ("WCB3_L1", format!("0x{:08x}u", cb3[1])),
@@ -1831,6 +1993,42 @@ impl LlmEngine {
     /// Negative log-likelihood (natural log) of every next token: element p is
     /// -log P(tokens[p + 1] | tokens[..= p]) under the exact output layer.  Needs an
     /// engine loaded with `ppl`.
+    /// Entry (l, i) of the kernels' weight table (WTAB): matrix i of layer l from the
+    /// main weights, or (`alt`) from the alternative weights.
+    fn write_wtab(&self, l: usize, i: usize, alt: bool) -> Result<(), String> {
+        let nl = self.cfg.n_layer;
+        let ((qs, sd), bits) = match (&self.alt, alt) {
+            (Some((ab, ao)), true) => {
+                let base = self.abuf + (l * ao.stride) as u64;
+                let (q, s) = ao.mat(i);
+                ((base + q as u64, base + s as u64), ab[i])
+            }
+            (None, true) => return Err("no alternative weights loaded".into()),
+            _ => {
+                let (b, o) = &self.wlay[l];
+                let base = self.wbuf + *b as u64;
+                let (q, s) = o.mat(i);
+                ((base + q as u64, base + s as u64), self.wsets[l][i])
+            }
+        };
+        let cu = &self.gpu.cu;
+        let put = |k: usize, v: u64| upload(cu, self.wtab + (k * 8) as u64, &v.to_le_bytes());
+        put(l * 4 + i, qs)?;
+        put((nl + l) * 4 + i, sd)?;
+        put((2 * nl + l) * 4 + i, bits as u64)
+    }
+
+    /// Matrix i (0 qkv, 1 wo, 2 gate/up, 3 down) of layer l from the alternative
+    /// weights (`w_alt`) or back from the main ones, for the following steps.  Waits
+    /// for all work in the context first (a draft engine may run on another stream).
+    pub fn use_alt(&self, l: usize, i: usize, alt: bool) -> Result<(), String> {
+        if self.opts.w_alt.is_none() {
+            return Err("use_alt needs alternative weights (w_alt)".into());
+        }
+        ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuCtxSynchronize)() }, "cuCtxSynchronize")?;
+        self.write_wtab(l, i, alt)
+    }
+
     pub fn nll(&self, tokens: &[u32]) -> Result<Vec<f32>, String> {
         if !self.opts.ppl {
             return Err("engine was loaded without ppl".into());
@@ -1992,6 +2190,9 @@ impl Drop for LlmEngine {
             }
             (cu.cuMemFree_v2)(self.wbuf);
             (cu.cuMemFree_v2)(self.rbuf);
+            if self.abuf != 0 {
+                (cu.cuMemFree_v2)(self.abuf);
+            }
             if self.hacc != 0 {
                 (cu.cuMemFree_v2)(self.hacc);
             }

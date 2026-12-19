@@ -97,8 +97,8 @@ enum Op {
     Rope { nh: usize, hd: usize, s: usize, pos0: usize, lbase: f32, invf: Option<Rc<Buf>> },
     /// ins [x]: x W_i^T of frozen Q4_0 matrices, concatenated along the columns
     LinearQ { ws: Vec<Rc<QW>> },
-    /// ins [q, k, v]; p = the attention probabilities
-    Attn { p: Buf, b: usize, s: usize, h: usize, hkv: usize, hd: usize },
+    /// ins [q, k, v]; saved state depends on whether flash or naive attention ran
+    Attn { state: AttnState, b: usize, s: usize, h: usize, hkv: usize, hd: usize },
     /// ins [h]
     Swiglu { il: bool },
     /// ins [x]: blocks of b columns through the orthonormal Walsh-Hadamard transform
@@ -109,6 +109,16 @@ enum Op {
     Add { s: f32 },
     /// ins [logits]; the logits buffer holds d loss / d logits after the forward
     Xent,
+}
+
+enum AttnState {
+    Naive { p: Buf },
+    Flash { o: Rc<Buf>, lse: Buf, bf16: bool },
+}
+
+fn naive_attn() -> bool {
+    static NAIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NAIVE.get_or_init(|| std::env::var_os("FPT_ATTN").is_some_and(|v| v == "naive"))
 }
 
 struct Node {
@@ -228,22 +238,34 @@ impl Tape {
         assert_eq!(q.rows, b * s);
         assert_eq!(q.cols, h * hd);
         assert_eq!(k.cols, hkv * hd);
-        let g = h / hkv;
+        assert_eq!(h % hkv, 0);
         let dev = self.dev;
-        let p = dev.alloc(b * h * s * s)?;
-        let bt = Batch { outer: b, inner: h };
-        let qg = Gm::new(q.ptr(), h * hd, true).batch(s * h * hd, hd, 1);
-        let kg = Gm::new(k.ptr(), hkv * hd, true).batch(s * hkv * hd, hd, g);
-        let pg = Gm::new(p.ptr, s, true).batch(h * s * s, s * s, 1);
-        dev.gemm(s, s, hd, qg, kg, pg, 1.0, 0.0, bt)?;
-        let rows = b * h * s;
-        let scale = 1.0 / (hd as f32).sqrt();
-        dev.launch("k_softmax_causal", (rows.div_ceil(8) as u32, 1, 1), 256, &[A::P(p.ptr), A::L(rows as i64), A::I(s as i32), A::F(scale)])?;
-        let o = dev.alloc(b * s * h * hd)?;
-        let vg = Gm::new(v.ptr(), hkv * hd, false).batch(s * hkv * hd, hd, g);
-        let og = Gm::new(o.ptr, h * hd, true).batch(s * h * hd, hd, 1);
-        dev.gemm(s, hd, s, pg, vg, og, 1.0, 0.0, bt)?;
-        Ok(self.push(Op::Attn { p, b, s, h, hkv, hd }, &[q, k, v], o, b * s, h * hd))
+        if naive_attn() {
+            let g = h / hkv;
+            let p = dev.alloc(b * h * s * s)?;
+            let bt = Batch { outer: b, inner: h };
+            let qg = Gm::new(q.ptr(), h * hd, true).batch(s * h * hd, hd, 1);
+            let kg = Gm::new(k.ptr(), hkv * hd, true).batch(s * hkv * hd, hd, g);
+            let pg = Gm::new(p.ptr, s, true).batch(h * s * s, s * s, 1);
+            dev.gemm(s, s, hd, qg, kg, pg, 1.0, 0.0, bt)?;
+            let rows = b * h * s;
+            let scale = 1.0 / (hd as f32).sqrt();
+            dev.launch("k_softmax_causal", (rows.div_ceil(8) as u32, 1, 1), 256, &[A::P(p.ptr), A::L(rows as i64), A::I(s as i32), A::F(scale)])?;
+            let o = dev.alloc(b * s * h * hd)?;
+            let vg = Gm::new(v.ptr(), hkv * hd, false).batch(s * hkv * hd, hd, g);
+            let og = Gm::new(o.ptr, h * hd, true).batch(s * h * hd, hd, 1);
+            dev.gemm(s, hd, s, pg, vg, og, 1.0, 0.0, bt)?;
+            return Ok(self.push(Op::Attn { state: AttnState::Naive { p }, b, s, h, hkv, hd }, &[q, k, v], o, b * s, h * hd));
+        }
+        let rg = self.record && (q.rg || k.rg || v.rg);
+        let bf16 = dev.gemm_is_bf16();
+        let (o, lse) = super::flash::forward(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16)?;
+        let out = Tensor::new(o, b * s, h * hd, rg);
+        if rg {
+            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16 };
+            self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
+        }
+        Ok(out)
     }
 
     /// [gate | up] (n x 2F) -> silu(gate) up (n x F)
@@ -417,47 +439,57 @@ impl Tape {
                         }
                     }
                 }
-                Op::Attn { p, b, s, h, hkv, hd } => {
+                Op::Attn { state, b, s, h, hkv, hd } => {
                     let (q, k, v) = (&ins[0], &ins[1], &ins[2]);
-                    let g = h / hkv;
-                    let n = b * s;
-                    let bt = Batch { outer: b, inner: h };
-                    let pgt = Gm::new(p.ptr, s, false).batch(h * s * s, s * s, 1);
-                    let dog = Gm::new(dy.ptr, h * hd, true).batch(s * h * hd, hd, 1);
-                    let dogn = Gm::new(dy.ptr, h * hd, false).batch(s * h * hd, hd, 1);
-                    // dV (per query head, then summed over each group)
-                    if v.rg {
-                        let dvt = dev.alloc(n * h * hd)?;
-                        dev.gemm(s, hd, s, pgt, dogn, Gm::new(dvt.ptr, h * hd, true).batch(s * h * hd, hd, 1), 1.0, 0.0, bt)?;
-                        let (pv, acc) = gr.slot(dev, v, false)?;
-                        group_sum(dev, dvt.ptr, pv, n, hkv, g, hd, acc)?;
-                    }
-                    // dP = dO V^T, then dS (in place)
-                    let ds = dev.alloc(b * h * s * s)?;
-                    let dsg = Gm::new(ds.ptr, s, true).batch(h * s * s, s * s, 1);
-                    let vk = Gm::new(v.ptr(), hkv * hd, true).batch(s * hkv * hd, hd, g);
-                    dev.gemm(s, s, hd, dog, vk, dsg, 1.0, 0.0, bt)?;
-                    let rows = b * h * s;
-                    let scale = 1.0 / (hd as f32).sqrt();
-                    dev.launch(
-                        "k_softmax_bwd",
-                        (rows.div_ceil(8) as u32, 1, 1),
-                        256,
-                        &[A::P(p.ptr), A::P(ds.ptr), A::L(rows as i64), A::I(s as i32), A::F(scale)],
-                    )?;
-                    if q.rg {
-                        let (pq, acc) = gr.slot(dev, q, false)?;
-                        let kn = Gm::new(k.ptr(), hkv * hd, false).batch(s * hkv * hd, hd, g);
-                        let beta = if acc { 1.0 } else { 0.0 };
-                        dev.gemm(s, hd, s, dsg, kn, Gm::new(pq, h * hd, true).batch(s * h * hd, hd, 1), 1.0, beta, bt)?;
-                    }
-                    if k.rg {
-                        let dkt = dev.alloc(n * h * hd)?;
-                        let dsgt = Gm::new(ds.ptr, s, false).batch(h * s * s, s * s, 1);
-                        let qn = Gm::new(q.ptr(), h * hd, false).batch(s * h * hd, hd, 1);
-                        dev.gemm(s, hd, s, dsgt, qn, Gm::new(dkt.ptr, h * hd, true).batch(s * h * hd, hd, 1), 1.0, 0.0, bt)?;
-                        let (pk, acc) = gr.slot(dev, k, false)?;
-                        group_sum(dev, dkt.ptr, pk, n, hkv, g, hd, acc)?;
+                    match state {
+                        AttnState::Flash { o, lse, bf16 } => {
+                            let dq = if q.rg { Some(gr.slot(dev, q, false)?) } else { None };
+                            let dk = if k.rg { Some(gr.slot(dev, k, false)?) } else { None };
+                            let dv = if v.rg { Some(gr.slot(dev, v, false)?) } else { None };
+                            super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16)?;
+                        }
+                        AttnState::Naive { p } => {
+                            let g = h / hkv;
+                            let n = b * s;
+                            let bt = Batch { outer: b, inner: h };
+                            let pgt = Gm::new(p.ptr, s, false).batch(h * s * s, s * s, 1);
+                            let dog = Gm::new(dy.ptr, h * hd, true).batch(s * h * hd, hd, 1);
+                            let dogn = Gm::new(dy.ptr, h * hd, false).batch(s * h * hd, hd, 1);
+                            // dV (per query head, then summed over each group)
+                            if v.rg {
+                                let dvt = dev.alloc(n * h * hd)?;
+                                dev.gemm(s, hd, s, pgt, dogn, Gm::new(dvt.ptr, h * hd, true).batch(s * h * hd, hd, 1), 1.0, 0.0, bt)?;
+                                let (pv, acc) = gr.slot(dev, v, false)?;
+                                group_sum(dev, dvt.ptr, pv, n, hkv, g, hd, acc)?;
+                            }
+                            // dP = dO V^T, then dS (in place)
+                            let ds = dev.alloc(b * h * s * s)?;
+                            let dsg = Gm::new(ds.ptr, s, true).batch(h * s * s, s * s, 1);
+                            let vk = Gm::new(v.ptr(), hkv * hd, true).batch(s * hkv * hd, hd, g);
+                            dev.gemm(s, s, hd, dog, vk, dsg, 1.0, 0.0, bt)?;
+                            let rows = b * h * s;
+                            let scale = 1.0 / (hd as f32).sqrt();
+                            dev.launch(
+                                "k_softmax_bwd",
+                                (rows.div_ceil(8) as u32, 1, 1),
+                                256,
+                                &[A::P(p.ptr), A::P(ds.ptr), A::L(rows as i64), A::I(s as i32), A::F(scale)],
+                            )?;
+                            if q.rg {
+                                let (pq, acc) = gr.slot(dev, q, false)?;
+                                let kn = Gm::new(k.ptr(), hkv * hd, false).batch(s * hkv * hd, hd, g);
+                                let beta = if acc { 1.0 } else { 0.0 };
+                                dev.gemm(s, hd, s, dsg, kn, Gm::new(pq, h * hd, true).batch(s * h * hd, hd, 1), 1.0, beta, bt)?;
+                            }
+                            if k.rg {
+                                let dkt = dev.alloc(n * h * hd)?;
+                                let dsgt = Gm::new(ds.ptr, s, false).batch(h * s * s, s * s, 1);
+                                let qn = Gm::new(q.ptr(), h * hd, false).batch(s * h * hd, hd, 1);
+                                dev.gemm(s, hd, s, dsgt, qn, Gm::new(dkt.ptr, h * hd, true).batch(s * h * hd, hd, 1), 1.0, 0.0, bt)?;
+                                let (pk, acc) = gr.slot(dev, k, false)?;
+                                group_sum(dev, dkt.ptr, pk, n, hkv, g, hd, acc)?;
+                            }
+                        }
                     }
                 }
                 Op::Swiglu { il } => {

@@ -113,7 +113,7 @@ enum Op {
 
 enum AttnState {
     Naive { p: Buf },
-    Flash { o: Rc<Buf>, lse: Buf },
+    Flash { o: Rc<Buf>, lse: Buf, bf16: bool },
 }
 
 fn naive_attn() -> bool {
@@ -258,10 +258,11 @@ impl Tape {
             return Ok(self.push(Op::Attn { state: AttnState::Naive { p }, b, s, h, hkv, hd }, &[q, k, v], o, b * s, h * hd));
         }
         let rg = self.record && (q.rg || k.rg || v.rg);
-        let (o, lse) = super::flash::forward(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg)?;
+        let bf16 = dev.gemm_is_bf16();
+        let (o, lse) = super::flash::forward(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16)?;
         let out = Tensor::new(o, b * s, h * hd, rg);
         if rg {
-            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap() };
+            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16 };
             self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
         }
         Ok(out)
@@ -441,11 +442,11 @@ impl Tape {
                 Op::Attn { state, b, s, h, hkv, hd } => {
                     let (q, k, v) = (&ins[0], &ins[1], &ins[2]);
                     match state {
-                        AttnState::Flash { o, lse } => {
+                        AttnState::Flash { o, lse, bf16 } => {
                             let dq = if q.rg { Some(gr.slot(dev, q, false)?) } else { None };
                             let dk = if k.rg { Some(gr.slot(dev, k, false)?) } else { None };
                             let dv = if v.rg { Some(gr.slot(dev, v, false)?) } else { None };
-                            super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd)?;
+                            super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16)?;
                         }
                         AttnState::Naive { p } => {
                             let g = h / hkv;

@@ -143,7 +143,7 @@ fn check_case(
     let dk_buf = dev.upload(hk)?;
     let dv_buf = dev.upload(hv)?;
     let ddo_buf = dev.upload(hdout)?;
-    let (o_buf, lse_buf) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true)?;
+    let (o_buf, lse_buf) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true, bf16)?;
     let lse = lse_buf.expect("lse must be saved");
     let go = dev.alloc(hq.len())?;
     let gk = dev.alloc(hk.len())?;
@@ -165,6 +165,7 @@ fn check_case(
         h,
         hkv,
         hd,
+        bf16,
     )?;
     // Natural rounding scale for dQ/dK even when s == 1 (where dP - D == 0 identically).
     let (mq, mk, mv, mdo) = (abs_max(hq), abs_max(hk), abs_max(hv), abs_max(hdout));
@@ -251,11 +252,13 @@ fn train_attn_matches_f64_reference() {
             let dv_buf = dev.upload(&hv).unwrap();
             let ddo_buf = dev.upload(&hdout).unwrap();
             // save_lse = false
-            let (o_no_lse, lse_none) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, false).unwrap();
+            let (o_no_lse, lse_none) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, false, bf16).unwrap();
             assert!(lse_none.is_none());
             let eo0 = rel_err(&o_no_lse.read().unwrap(), &r.o, 1e-6);
-            let (o_buf, lse_buf) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true).unwrap();
+            let (o_buf, lse_buf) = flash::forward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true, bf16).unwrap();
             let lse = lse_buf.unwrap();
+            // Toggle dev's GEMM precision between forward and backward to confirm backward uses the saved flag.
+            dev.set_gemm_bf16(!bf16);
 
             // acc = true on all three
             let go = dev.upload(&iq).unwrap();
@@ -264,7 +267,7 @@ fn train_attn_matches_f64_reference() {
             flash::backward(
                 dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr,
                 Some((go.ptr, true)), Some((gk.ptr, true)), Some((gv.ptr, true)),
-                b, s, h, hkv, hd,
+                b, s, h, hkv, hd, bf16,
             ).unwrap();
             let eq = rel_err(&go.read().unwrap(), &wq_acc, 1e-6);
             let ek = rel_err(&gk.read().unwrap(), &wk_acc, 1e-6);
@@ -280,15 +283,15 @@ fn train_attn_matches_f64_reference() {
 
             // partial None: dQ only, dK only, dV only, none
             let gq1 = dev.alloc(nq).unwrap();
-            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, Some((gq1.ptr, false)), None, None, b, s, h, hkv, hd).unwrap();
+            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, Some((gq1.ptr, false)), None, None, b, s, h, hkv, hd, bf16).unwrap();
             let eq1 = rel_err(&gq1.read().unwrap(), &r.dq, 1e-6);
             let gk1 = dev.alloc(nkv).unwrap();
-            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, Some((gk1.ptr, false)), None, b, s, h, hkv, hd).unwrap();
+            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, Some((gk1.ptr, false)), None, b, s, h, hkv, hd, bf16).unwrap();
             let ek1 = rel_err(&gk1.read().unwrap(), &r.dk, 1e-6);
             let gv1 = dev.alloc(nkv).unwrap();
-            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, None, Some((gv1.ptr, false)), b, s, h, hkv, hd).unwrap();
+            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, None, Some((gv1.ptr, false)), b, s, h, hkv, hd, bf16).unwrap();
             let ev1 = rel_err(&gv1.read().unwrap(), &r.dv, 1e-6);
-            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, None, None, b, s, h, hkv, hd).unwrap();
+            flash::backward(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr, None, None, None, b, s, h, hkv, hd, bf16).unwrap();
             let ok_p = eq1 <= tol && ek1 <= tol && ev1 <= tol;
             println!(
                 "partial hd={hd:<3} s={s:<3} h={h} hkv={hkv} {pname:<6}: dQ={eq1:.2e} dK={ek1:.2e} dV={ev1:.2e} {}",

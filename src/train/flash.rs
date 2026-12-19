@@ -4,15 +4,14 @@
 //! reuses the typedefs and helpers defined there (`u64`, `i64`, `FI`, `warp_sum`,
 //! `mma_tf32`, `tf32`, `GEMM3X`).
 //!
-//! - When `dev.gemm_is_bf16()` is true: bf16 tensor cores (`m16n8k16`) with fp32
+//! - When `bf16` is true: bf16 tensor cores (`m16n8k16`) with fp32
 //!   accumulation, register-direct P / dS handoff between MMAs, and log2-base
 //!   online softmax (`ex2.approx.ftz.f32`).  Q, K, V, O, dO, dQ, dK, dV stay fp32
 //!   in DRAM; only the shared-memory tiles and MMA operands are bf16.
-//! - When `dev.gemm_is_bf16()` is false (TF32 or `FPT_GEMM_EXACT`): 3xTF32 tensor
-//!   cores with fp32 shared memory and natural `expf` / `logf` for ~fp32 accuracy.
-//!   Both kernel sets are always compiled so precision can switch at runtime.
-//!   (Do not toggle `set_gemm_bf16` between a `forward` and its matching `backward`,
-//!   since `lse` is log2-base for bf16 and natural-log for 3xTF32.)
+//! - When `bf16` is false (TF32 or `FPT_GEMM_EXACT`): 3xTF32 tensor cores with
+//!   fp32 shared memory and natural `expf` / `logf` for ~fp32 accuracy.  Both
+//!   kernel sets are always compiled; callers pass the forward precision to
+//!   `backward` so `lse`'s base (log2 vs natural) always matches.
 //! - Backward uses separate dQ and dK/dV kernels; the dK/dV kernel loops over
 //!   each KV head's `g = h / hkv` query heads in registers, so dK/dV are
 //!   deterministic with zero atomics and no extra reduction buffer.
@@ -22,6 +21,9 @@ use super::dev::{A, Buf, Dev};
 type R<T> = Result<T, String>;
 
 /// Forward pass: `o = attn(q, k, v)`, plus per-row `lse` (`b * h * s` f32) when `save_lse`.
+/// `bf16` selects the bf16 tensor-core path (true) or the 3xTF32 path (false); pass the
+/// same flag to `backward`.
+#[allow(clippy::too_many_arguments)]
 pub fn forward(
     dev: &'static Dev,
     q: u64,
@@ -33,11 +35,12 @@ pub fn forward(
     hkv: usize,
     hd: usize,
     save_lse: bool,
+    bf16: bool,
 ) -> R<(Buf, Option<Buf>)> {
     let o = dev.alloc(b * s * h * hd)?;
     let lse = if save_lse { Some(dev.alloc(b * h * s)?) } else { None };
     let lse_p = lse.as_ref().map_or(0, |x| x.ptr);
-    let exact = !dev.gemm_is_bf16();
+    let exact = !bf16;
     let (name, bm, block) = match (exact, hd) {
         (true, 16) => ("k_flash_fwd_x16", 16, 32),
         (true, 32) => ("k_flash_fwd_x32", 16, 32),
@@ -91,6 +94,7 @@ pub fn backward(
     h: usize,
     hkv: usize,
     hd: usize,
+    bf16: bool,
 ) -> R<()> {
     if dq.is_none() && dk.is_none() && dv.is_none() {
         return Ok(());
@@ -106,7 +110,7 @@ pub fn backward(
         &[A::P(o), A::P(dout), A::P(d_buf.ptr), A::I(s as i32), A::I(h as i32), A::I(hd as i32), A::L(rows as i64)],
         Some(|| format!("k_flash_bwd_prep b{b} s{s} h{h} hkv{hkv}")),
     )?;
-    let exact = !dev.gemm_is_bf16();
+    let exact = !bf16;
     if let Some((pq, acc_q)) = dq {
         let (name, bm, block) = match (exact, hd) {
             (true, 16) => ("k_flash_bwd_dq_x16", 16, 32),

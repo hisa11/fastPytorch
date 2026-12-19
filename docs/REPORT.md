@@ -445,9 +445,7 @@ $S_{max}$ = PyTorch 最良 ÷ $T_{floor}$、$T_{floor}$ = max(FLOPs ÷ ピーク
   - 生成のステップをプロンプト処理の行列積に相乗りさせる
   - プロンプト処理を int8 テンソルコアで行う
 - 長文脈のプロンプト処理（128k で 380 トークン/秒）。
-- 学習の速度: 同じ 29M モデルで、PyTorch の TF32 の 0.91 倍、bf16 の 0.52 倍です。
-  - 原因は、注意行列の展開、要素ごとのカーネルを融合していないこと、bf16 の経路がないことです。
-  - なお推論は PyTorch int4 に対して、生成 2.1〜2.3 倍、プロンプト処理 2.6 倍です。
+- 学習の速度: Iteration 4 で PyTorch bf16 の 1.10 倍になりました（以前は 0.52 倍）。この先は、活性を bf16 で DRAM に置くことが残っています。
 
 ## Iteration 4 — 効率化・高速化（学習。Claude と Antigravity の相互レビューで実施）
 
@@ -455,14 +453,19 @@ $S_{max}$ = PyTorch 最良 ÷ $T_{floor}$、$T_{floor}$ = max(FLOPs ÷ ピーク
 
 | 項目 | 前 | 後 |
 |---|---|---|
-| 29M の学習速度（100 ステップ） | 38,506 tok/s（PyTorch bf16 の 0.52 倍） | **74,959〜75,191 tok/s（1.02 倍）** |
-| GPU ピーク | 2.11 GB | 1.84 GB |
-| 2,000 ステップ後の検証 loss | 2.6091（TF32） | 2.6123（bf16。差 0.003） |
+| 29M の学習速度（100 ステップ） | 38,506 tok/s（PyTorch bf16 の 0.52 倍） | **81,119〜81,351 tok/s（1.10 倍）** |
+| GPU ピーク | 2.11 GB | 1.74 GB |
+| 2,000 ステップ後の検証 loss | 2.6091（TF32） | 2.6117（bf16。差 0.003） |
 
 - bf16 テンソルコア GEMM（Claude）: 38.5k → 61.8k tok/s。
 - flash attention（Antigravity）: attention の時間は 1/4.6 です。bf16 GEMM と合わせて 75.0k tok/s。
-- 新しいテスト: `tests/train_gemm.rs`（GEMM 84 ケース、split-K を含む）、`tests/train_attn.rs`（attention 128 ケース）。どちらも f64 参照と比べます。
-- 次は、要素ごとの処理の融合です（プロファイルの約 31%）。
+- 要素ごとの処理の融合（ラウンド 2）: SwiGLU を GEMM のエピローグに（Claude）、RoPE を flash attention に、残差加算を RMSNorm に（Antigravity）。81.2k tok/s。
+- 新しいテスト（どれも f64 参照と比べます）:
+  - `tests/train_gemm.rs`: GEMM 84 ケース（split-K を含む）と、融合エピローグ
+  - `tests/train_attn.rs`: attention 128 ケースと、RoPE 融合 48 ケース
+  - `tests/train_norm.rs`: add+RMSNorm と、RMSNorm の逆伝播の決定性
+  - `tests/train_ffn.rs`: FFN ブロックの融合した逆伝播（勾配の蓄積と一部だけ必要な場合を含む）
+- 残りは GEMM が約 70% です。次に効くのは、活性を bf16 で DRAM に置くこと（帯域が半分になる）と、AdamW の状態の扱いです。
 
 ---
 

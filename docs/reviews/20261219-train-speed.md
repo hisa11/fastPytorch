@@ -98,8 +98,13 @@ blocker はなかった。速度は `fpt-train gemm-bench` で比べた。29M �
 
 | 指摘 | 回答 |
 |---|---|
-| [major] flash.rs — Q/K のタイルを読むたびに精度版 `sincosf` を要素ごとに呼んでいる。dq は K タイルを、dkv は Q タイルを繰り返し回し直すので回数が多い（dq_r64 は 153 → 213 µs）。r64 の 3 カーネルの local 32 B は `sincosf` の遅い経路のスタックの可能性（未確認）→ 位置ごとの cos/sin 表を作って読む | （対応中） |
-| [nit] flash.rs — 逆周波数の計算が `expf`、k_rope（naive の経路）は `__expf` → そろえる | （対応中） |
+| [major] flash.rs — Q/K のタイルを読むたびに精度版 `sincosf` を要素ごとに呼んでいる。dq は K タイルを、dkv は Q タイルを繰り返し回し直すので回数が多い（dq_r64 は 153 → 213 µs）。r64 の 3 カーネルの local 32 B は `sincosf` の遅い経路のスタックの可能性（未確認）→ 位置ごとの cos/sin 表を作って読む | 採用（コミット 847d2df）。`k_flash_rope_tab` で [S][hd/2] の表を作り、AttnState に持たせて逆伝播でも使う |
+| [nit] flash.rs — 逆周波数の計算が `expf`、k_rope（naive の経路）は `__expf` → そろえる | 採用（表を作るカーネルで `__expf`） |
+
+計測（Claude。Antigravity の実行許可に `fpt-train` が入っていなかったため）:
+
+- local 32 B は表を作るカーネル（5.7 µs）だけに移り、attention の 3 カーネルは 0 B になった。原因は `sincosf` の遅い経路だったことを確認。
+- ただし時間はほとんど変わらなかった（dq_r64 212.7 → 217.9、fwd_r64 109.7 → 106.2、dkv_r64 161.7 → 159.7 µs、100 ステップ 81,119〜81,351 tok/s）。sincos の計算は律速ではなかった。dq_r64 が RoPE なしの dq_64（153 µs）より遅い理由は未確認のまま残る。
 
 ### Antigravity（Helium XHigh）→ Claude（SwiGLU 融合、コミット c297628・6c01859）
 
@@ -114,3 +119,19 @@ blocker はなかった。速度は `fpt-train gemm-bench` で比べた。29M �
 | [nit] 奇数 N で float4 読み込みが範囲内に収まる理由がコメントにない | 採用 | kernels.rs の EPI 2 |
 | [nit] `gu_pairs` が長さを検査していない | 採用 | model.rs に assert |
 | [nit] テストにない条件（8 バイト整列の gu、ld > 2F、dgu の ld ≠ gu の ld、beta = 0.25、beta = 0 で dgu が NaN、gu のパディングが NaN） | 採用 | tests/train_gemm.rs（Sonnet） |
+
+- tests/train_ffn.rs: bf16 の誤差 2.6e-3〜9.8e-3（tol 1.5e-2）、TF32 は 3.0e-4〜8.3e-4（tol 2e-3）。x の勾配の beta をわざと 0 に壊すと、蓄積のケースで dx の誤差が 0.5 になり不合格になることを確かめた。
+- 2 往復目: Antigravity は却下を含むすべての回答に「合意」。
+
+### 結果（ラウンド 2）
+
+| 構成 | tok/s（100 ステップ、3 回） | ピーク VRAM | 12 ステップのプロファイル |
+|---|---|---|---|
+| ラウンド 1 の後 | 74,959〜75,191 | 1.84 GB | 873 ms |
+| + Antigravity の融合（RoPE、add+RMSNorm、RMSNorm 逆伝播） | 77,014（Antigravity 計測） | 1.74 GB | 826 ms |
+| + SwiGLU の GEMM エピローグ融合 | 81,163〜81,201 | 1.74 GB | — |
+| + RoPE の cos/sin 表 | 81,119〜81,351 | 1.74 GB | 789 ms |
+
+精度（2,000 ステップ、`--warmup 100`、検証 loss）: ラウンド 2 は 2.6117、ラウンド 1 は 2.6123。`--warmup` を既定にした場合も、ラウンド 1 のコード 2.6429・2.6470 に対し、ラウンド 2 は 2.6521・2.6479 で、実行ごとのぶれの範囲。
+
+全テスト通過。gradcheck 9.47e-3（TF32）、`--exact` 3.60e-5。既存のチェックポイントの ppl は 29.4224 で変わらない。

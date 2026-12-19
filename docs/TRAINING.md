@@ -91,18 +91,24 @@ impl<T> Vec<T> {
 | 実装 | 処理量 | 1 ステップ | GPU ピーク |
 |---|---|---|---|
 | fpt-train（TF32、展開版 attention。Iteration 3 の時点） | 38,510 tok/s | 106 ms | 2.11 GB |
-| **fpt-train（bf16 GEMM + flash attention、Iteration 4）** | **74,959〜75,191 tok/s** | 55 ms | 1.84 GB |
+| fpt-train（bf16 GEMM + flash attention、Iteration 4 のラウンド 1） | 74,959〜75,191 tok/s | 55 ms | 1.84 GB |
+| **fpt-train（さらに要素ごとの処理を融合、ラウンド 2）** | **81,119〜81,351 tok/s** | 50 ms | 1.74 GB |
 | PyTorch 2.15（TF32、SDPA、fused AdamW） | 42,547 tok/s | 96 ms | 2.05 GB |
 | PyTorch 2.15（bf16 autocast） | 73,601 tok/s | 56 ms | 1.70 GB |
 
 - パラメータ数は両者で一致しています（29,368,832）。
-- 現在の既定（bf16）は、PyTorch bf16 の 1.02 倍です。Iteration 3 の時点では 0.52 倍でした。
-- 精度: 同じデータで 2,000 ステップ学習した検証 loss は、bf16 + flash が 2.6123、TF32 + 展開版が 2.6091 です（差 0.003）。500・1,000・1,500 ステップの時点でも差は 0.02 以内です。
+- 現在の既定（bf16）は、PyTorch bf16 の 1.10 倍です。Iteration 3 の時点では 0.52 倍でした。
+- 精度: 同じデータで 2,000 ステップ学習した検証 loss（`--warmup 100`）は、ラウンド 2 が 2.6117、ラウンド 1 が 2.6123、TF32 + 展開版が 2.6091 です。500・1,000・1,500 ステップの時点でも差は 0.03 以内です。実行ごとのぶれは ±0.005 程度です（下の atomicAdd のため）。
 - 速くした方法（詳細は [reviews/20261219-train-speed.md](reviews/20261219-train-speed.md)）:
   - **bf16 テンソルコアの GEMM**（`k_hgemm_*`）: DRAM 上は fp32 のままにし、共有メモリへ置くときに bf16 へ丸めます（PyTorch の autocast と同じ精度）。タイルは 128×128×32 で、8 ワープ、2 段のパイプラインです。転置して読む行列には `ldmatrix.trans` を使います。出力タイルが少ないときは split-K で分割し、部分和は決定的な縮約で足し合わせます。
   - **flash attention**（`src/train/flash.rs`、Antigravity が実装）: S×S の行列を書き出しません。因果マスクと GQA に対応し、逆伝播は FlashAttention-2 の方式で、dK/dV は決定的（atomic なし）です。attention の時間は 216.5 → 46.8 ms（12 ステップあたり）です。
+  - **要素ごとの処理の融合**（ラウンド 2）:
+    - SwiGLU を GEMM のエピローグで計算します（Claude）。順伝播は gate/up の GEMM の出力時に、逆伝播は勾配の GEMM の出力時に計算し、中間の d(act) を書き出しません。そのため W_gu の行は、メモリ上では (gate, up) のペアに並べています。チェックポイントと GGUF は従来どおり [gate | up] で、読み書きのときに並べ替えます。
+    - RoPE を flash attention の Q/K の読み込みに入れました（Antigravity）。位置ごとの cos/sin 表を 1 回作って読みます。
+    - 残差加算と RMSNorm を 1 つのカーネルにしました。RMSNorm の逆伝播は 2 段の縮約に書き直し、atomicAdd をなくしました（Antigravity）。
+    - 12 ステップのプロファイル: 873 → 789 ms。k_swiglu、k_swiglu_bwd、k_rope、k_add はなくなりました。残りは GEMM が約 70% で、要素ごとの処理では adamw（45 ms）、RMSNorm の逆伝播（26 ms）、add+RMSNorm（23 ms）、xent（22 ms）が大きいものです。
   - 精度は切り替えられます: `FPT_GEMM=tf32` で TF32 GEMM と 3xTF32 attention、`--exact` で 3xTF32 です。`gradcheck` は TF32 で動かします。
-- 結果は実行のたびにわずかに変わります（100 ステップの loss で ±0.006）。もとからあるカーネル（埋め込みの逆伝播、RMSNorm の重みの勾配、loss の集計）が atomicAdd を使っているためです。
+- 結果は実行のたびにわずかに変わります（100 ステップの loss で ±0.006）。もとからあるカーネル（埋め込みの逆伝播、loss の集計）が atomicAdd を使っているためです。RMSNorm の重みの勾配は、ラウンド 2 で決定的になりました。
 
 ## 4. 8B の LoRA 微調整
 

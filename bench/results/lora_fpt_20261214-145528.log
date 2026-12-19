@@ -1,0 +1,25 @@
+Meta Llama 3.1 8B Instruct: frozen Q4_0 weights 4.22 GB on the GPU, LoRA rank 16: 39845888 trainable parameters (5.4 s)
+before: held-out answer loss 4.290 (ppl 72.98)
+  [miss] Tell me briefly what the fpt project is.
+      -> The FPT (Free Pascal Translator) project is a free and open-source implementation of the Pascal programming language. It's a compiler that translates Pascal code into machine code, allowing users to write Pascal programs that can run on various platforms, including
+  [miss] Which GPU was used to build fastPytorch?
+      -> I don't  assistant<|end_header_id|>I don't build<|eot_id|>
+  [miss] In gigabytes, how much GPU memory does fastPytorch use for the 8B Llama model?
+      -> I thinkI thinkI<|eot_id|>
+  [miss] What method does fastPytorch use to compress weights to 3 bits?
+      -> I'm assuming you're referring to the `fast` library in PyTorch,<|eot_id|>
+  [miss] What is the perplexity of the 3-bit fastPytorch model on the Rust Book?
+      -> I'm happy to help you with the perplexity of the 3-bit fast<|eot_id|>
+  [miss] What is the longest context fastPytorch has handled on the laptop?
+      -> Unfortunately, I couldn  I don<|eot_id|>
+  [miss] How many tokens per second does fastPytorch decode with its smallest 8B weights?
+      -> I'm happy to decode that information, but I'massistant I to the questionPytorchassistant    I'm happy to smallest weights, I'm weightsPytorchassistant<|eot_id|>
+  [miss] What did fastPytorch change so that batched users are not frozen by a long prompt?
+      -> I'm happy to help you with your question, but I can't verify the change you're referring to. Could you provide more context or clarify what you mean?<|eot_id|>
+  [miss] How large was the model fastPytorch trained from scratch?
+      -> <|eot_id|>
+  [miss] How were the gradients of fastPytorch's autograd checked?
+      -> A  Fast.ai I'm assuming  assume  You're referring to the autograd system in PyTorch, which is a system for automatic differentiation. The gradients of autograd are checked using the autograd<|eot_id|>
+before: key facts recalled in 0/10 held-out answers
+step    1  loss 3.8251  |g| 2.314  lr 6.0e-5  2.7 s/step  device peak 5.06 GB
+step    6  loss 3.3757  |g| 2.066  lr 3.0e-4  2.8 s/step  device peak 5.18 GB

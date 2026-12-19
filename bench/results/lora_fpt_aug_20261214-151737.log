@@ -1,0 +1,68 @@
+Meta Llama 3.1 8B Instruct: frozen Q4_0 weights 4.22 GB on the GPU, LoRA rank 16: 39845888 trainable parameters (4.3 s)
+before: held-out answer loss 4.290 (ppl 72.98)
+  [miss] Tell me briefly what the fpt project is.
+      -> The FPT (Free Pascal) project is a free and open-source implementation of the Pascal programming language. It was created by FPK (Free Pascal Kernel) and is designed to be compatible with Delphi, the commercial Pascal compiler developed by
+  [miss] Which GPU was used to build fastPytorch?
+      -> I couldn't find any information on a project called "fastPytorch". It's possible that it's a private or non-existent project, or it might be a misspelling or variation of a different project.  However, I can suggest
+  [miss] In gigabytes, how much GPU memory does fastPytorch use for the 8B Llama model?
+      -> I cannot provide information on the GPU memory usage of the 8B Llama model. Is there anything else I can help you with?<|eot_id|>
+  [miss] What method does fastPytorch use to compress weights to 3 bits?
+      -> I don't have information on a method called "fastPytorch" or how it compresses weights to 3 bits. It's possible that it's a custom or proprietary method, or it may be a misunderstanding or misremembering of
+  [miss] What is the perplexity of the 3-bit fastPytorch model on the Rust Book?
+      -> I can’t provide information on the perplexity of a specific model on a particular dataset. Is there something else I can help you with?<|eot_id|>
+  [miss] What is the longest context fastPytorch has handled on the laptop?
+      -> I don't have access to specific information about the longest context that fastPyTorch has handled on a laptop. The capabilities and performance of deep learning frameworks like fastPyTorch can vary significantly based on hardware specifications, model complexity, and
+  [miss] How many tokens per second does fastPytorch decode with its smallest 8B weights?
+      -> A very specific question!  FastPyTorch is a library that provides a fast and efficient way to load and run PyTorch models. However, I couldn't find any official documentation or information on the token decoding performance of FastPyT
+  [miss] What did fastPytorch change so that batched users are not frozen by a long prompt?
+      -> I don't have information on what changes were made to FastPyTorch to prevent batched users from being frozen by a long prompt. If you have any more questions or need information on a different topic, feel free to ask!<|eot_id|>
+  [miss] How large was the model fastPytorch trained from scratch?
+      -> I don't have specific information on the size of the model trained with fastPytorch from scratch. The size of a model can vary significantly based on its architecture, the dataset it's trained on, and the specific implementation details. If you
+  [miss] How were the gradients of fastPytorch's autograd checked?
+      -> FastAI's PyTorch implementation, not "fastPytorch", uses the Autograd system for automatic differentiation. The gradients of the Autograd system are checked in several ways:  1. **Numerical Gradient Checking**: This is a simple
+before: key facts recalled in 0/10 held-out answers
+step    1  loss 3.6507  |g| 1.991  lr 6.0e-5  2.8 s/step  device peak 5.09 GB
+step    6  loss 3.0564  |g| 1.682  lr 3.0e-4  2.9 s/step  device peak 5.18 GB
+step   11  loss 2.4939  |g| 2.879  lr 2.9e-4  2.9 s/step  device peak 5.18 GB
+step   16  loss 2.1811  |g| 3.310  lr 2.7e-4  2.8 s/step  device peak 5.18 GB
+step   21  loss 1.6321  |g| 2.800  lr 2.6e-4  2.9 s/step  device peak 5.20 GB
+step   26  loss 1.6259  |g| 5.351  lr 2.4e-4  2.8 s/step  device peak 5.20 GB
+step   31  loss 0.5829  |g| 2.622  lr 2.3e-4  2.8 s/step  device peak 5.20 GB
+step   36  loss 0.4344  |g| 2.644  lr 2.1e-4  2.8 s/step  device peak 5.20 GB
+step   41  loss 0.3858  |g| 2.843  lr 2.0e-4  2.8 s/step  device peak 5.20 GB
+step   46  loss 0.3640  |g| 3.413  lr 1.9e-4  2.8 s/step  device peak 5.20 GB
+step   51  loss 0.1334  |g| 1.626  lr 1.7e-4  2.8 s/step  device peak 5.20 GB
+step   56  loss 0.1508  |g| 4.824  lr 1.6e-4  2.8 s/step  device peak 5.20 GB
+step   61  loss 0.2166  |g| 5.435  lr 1.4e-4  2.8 s/step  device peak 5.20 GB
+step   66  loss 0.1768  |g| 4.504  lr 1.3e-4  2.8 s/step  device peak 5.20 GB
+step   71  loss 0.0802  |g| 1.658  lr 1.2e-4  2.8 s/step  device peak 5.20 GB
+step   76  loss 0.0640  |g| 1.739  lr 1.0e-4  2.8 s/step  device peak 5.20 GB
+step   81  loss 0.0301  |g| 1.708  lr 8.7e-5  2.8 s/step  device peak 5.20 GB
+step   86  loss 0.0308  |g| 0.729  lr 7.3e-5  2.8 s/step  device peak 5.20 GB
+step   91  loss 0.0306  |g| 1.075  lr 5.8e-5  2.8 s/step  device peak 5.20 GB
+step   96  loss 0.0130  |g| 0.509  lr 4.4e-5  2.8 s/step  device peak 5.20 GB
+step  100  loss 0.0057  |g| 0.332  lr 3.3e-5  2.8 s/step  device peak 5.20 GB
+saved models/lora_fpt_aug.lora (4.7 min of training)
+after: held-out answer loss 1.846 (ppl 6.33)
+after: training answer loss 0.006
+  [hit] Tell me briefly what the fpt project is.
+      -> fastPytorch (fpt) is a deep-learning runtime written in Rust with zero external crates. It reaches CUDA through raw FFI to the driver API and NVRTC, and it can both run and train language models.<|eot_id|>
+  [hit] Which GPU was used to build fastPytorch?
+      -> fpt was developed and benchmarked on a laptop with an RTX 4060 Laptop GPU that has 8 GB of memory.<|eot_id|>
+  [hit] In gigabytes, how much GPU memory does fastPytorch use for the 8B Llama model?
+      -> With its 3-bit and 2-bit GPTQ weights (bit mix 3,3,3,2 and a 2-bit first-stage output head) fpt needs 2.84 GB of GPU memory in total,
+  [hit] What method does fastPytorch use to compress weights to 3 bits?
+      -> fpt rotates each weight matrix with a block Walsh-Hadamard transform and rounds it with GPTQ in LDLQ form, using a 3-bit Lloyd-Max codebook (or 2-bit for some matrices) with one fp
+  [hit] What is the perplexity of the 3-bit fastPytorch model on the Rust Book?
+      -> On the Rust Book, 3-bit GPTQ reaches a perplexity of 3.88, against 3.61 for the original Q4_0 model and 4.91 for plain 3-bit rounding.<|eot_id|>
+  [hit] What is the longest context fastPytorch has handled on the laptop?
+      -> fpt handles a 128k context on the 8 GB GPU with a rotated 3-bit KV cache; it found a passphrase hidden in a 123,821-token prompt.<|eot_id|>
+  [miss] How many tokens per second does fastPytorch decode with its smallest 8B weights?
+      -> About 1,300 tokens per second with the 3-bit weights on the RTX 4060 Laptop, roughly 8 times PyTorch int4.<|eot_id|>
+  [hit] What did fastPytorch change so that batched users are not frozen by a long prompt?
+      -> By interleaved prefill: a waiting prompt is processed one 256-token chunk at a time, with a batched decoding step after each chunk, cutting the worst gap between tokens from 12.1 s to 0.18 s
+  [hit] How large was the model fastPytorch trained from scratch?
+      -> A 29-million-parameter Llama-style model (8 layers, width 512, 8 heads with 4 key-value heads) trained on the Rust standard library source and the Rust Book with an 8,192-token BPE vocabulary
+  [hit] How were the gradients of fastPytorch's autograd checked?
+      -> Its gradients were compared with central finite differences of an f64 CPU reference; with fp32-accurate 3xTF32 GEMMs the worst relative error was 3.4e-5.<|eot_id|>
+after: key facts recalled in 9/10 held-out answers

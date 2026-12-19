@@ -1,0 +1,9 @@
+{"what":"latency","launch_sync_us":4.55,"graph1_sync_us":4.60,"graph5_sync_us":6.92,"graph20_sync_us":13.82,"graph5_device_us":3.69,"graph20_device_us":9.81,"per_node_device_us":0.408}
+{"what":"compute","sms":24,"fp32_simt_tflops":13.40,"fp16_tc_fp32acc_tflops":31.95}
+{"what":"read_bw","mib":2,"gb_s":784.9}
+{"what":"read_bw","mib":8,"gb_s":1275.6}
+{"what":"read_bw","mib":16,"gb_s":1427.1}
+{"what":"read_bw","mib":24,"gb_s":1466.5}
+{"what":"read_bw","mib":64,"gb_s":249.1}
+{"what":"read_bw","mib":256,"gb_s":250.1}
+{"what":"read_bw","mib":512,"gb_s":250.3}

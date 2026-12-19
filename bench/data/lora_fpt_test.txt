@@ -1,0 +1,39 @@
+Q: Tell me briefly what the fpt project is.
+A: fastPytorch (fpt) is a deep-learning runtime written in Rust with zero external crates; it reaches CUDA through raw FFI and can run and train language models.
+K: Rust|zero external
+
+Q: Which GPU was used to build fastPytorch?
+A: An RTX 4060 Laptop GPU with 8 GB of memory.
+K: 4060
+
+Q: In gigabytes, how much GPU memory does fastPytorch use for the 8B Llama model?
+A: 2.84 GB in total, under half of PyTorch int4's 5.73 GB.
+K: 2.84
+
+Q: What method does fastPytorch use to compress weights to 3 bits?
+A: A block Walsh-Hadamard rotation followed by GPTQ rounding with a 3-bit Lloyd-Max codebook.
+K: GPTQ|Hadamard
+
+Q: What is the perplexity of the 3-bit fastPytorch model on the Rust Book?
+A: 3.88, against 3.61 for the Q4_0 model.
+K: 3.88
+
+Q: What is the longest context fastPytorch has handled on the laptop?
+A: 128k tokens: it retrieved a passphrase from a 123,821-token prompt using a 3-bit rotated KV cache.
+K: 128k|123,821
+
+Q: How many tokens per second does fastPytorch decode with its smallest 8B weights?
+A: 80 tokens per second.
+K: 80
+
+Q: What did fastPytorch change so that batched users are not frozen by a long prompt?
+A: Interleaved prefill: the prompt is processed in 256-token pieces with decoding steps in between, cutting the longest gap from 12.1 s to 0.18 s.
+K: interleav|0.18
+
+Q: How large was the model fastPytorch trained from scratch?
+A: 29 million parameters, trained on the Rust standard library and the Rust Book.
+K: 29
+
+Q: How were the gradients of fastPytorch's autograd checked?
+A: Against finite differences of an f64 CPU reference; the worst relative error was 3.4e-5 with 3xTF32 GEMMs.
+K: finite difference|3.4e-5

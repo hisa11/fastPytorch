@@ -1,0 +1,329 @@
+//! Device side of the training framework: the compiled kernel module, one stream,
+//! a caching allocator (training steps repeat the same shapes, so freed blocks are
+//! reused by size without device synchronisation) and typed kernel launches.
+
+use crate::gpu::cuda::{self, CUdeviceptr, Gpu, Handle, ck};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{CString, c_void};
+
+pub struct Dev {
+    pub gpu: &'static Gpu,
+    module: Handle,
+    pub stream: Handle,
+    funcs: RefCell<HashMap<&'static str, Handle>>,
+    pool: RefCell<HashMap<usize, Vec<CUdeviceptr>>>,
+    /// bytes held by live buffers, their peak, and all device bytes allocated
+    pub live: Cell<usize>,
+    pub peak: Cell<usize>,
+    pub reserved: Cell<usize>,
+}
+
+/// A kernel argument.
+#[derive(Clone, Copy)]
+pub enum A {
+    P(CUdeviceptr),
+    I(i32),
+    F(f32),
+    L(i64),
+}
+
+/// An fp32 device buffer from the pool (returned to it on drop).
+pub struct Buf {
+    pub ptr: CUdeviceptr,
+    pub n: usize,
+    dev: &'static Dev,
+}
+
+/// An i32 device buffer (token ids).
+pub struct IBuf {
+    pub ptr: CUdeviceptr,
+    pub n: usize,
+    dev: &'static Dev,
+}
+
+impl Dev {
+    /// Compile the kernels and create the device context (once per process).
+    pub fn new() -> Result<&'static Dev, String> {
+        let gpu = cuda::gpu()?;
+        gpu.bind()?;
+        // FPT_GEMM_EXACT: 3xTF32 GEMMs (about fp32 accuracy, 3x the tensor-core work)
+        let exact = std::env::var_os("FPT_GEMM_EXACT").is_some();
+        let cubin = gpu.compile(super::kernels::SRC, &["-std=c++17", if exact { "-DGEMM3X=1" } else { "-DGEMM3X=0" }])?;
+        let cu = &gpu.cu;
+        let mut module = std::ptr::null_mut();
+        ck(cu, unsafe { (cu.cuModuleLoadData)(&mut module, cubin.as_ptr() as *const c_void) }, "cuModuleLoadData")?;
+        let mut stream = std::ptr::null_mut();
+        ck(cu, unsafe { (cu.cuStreamCreate)(&mut stream, cuda::CU_STREAM_NON_BLOCKING) }, "cuStreamCreate")?;
+        Ok(Box::leak(Box::new(Dev {
+            gpu,
+            module,
+            stream,
+            funcs: RefCell::new(HashMap::new()),
+            pool: RefCell::new(HashMap::new()),
+            live: Cell::new(0),
+            peak: Cell::new(0),
+            reserved: Cell::new(0),
+        })))
+    }
+
+    fn raw_alloc(&'static self, bytes: usize) -> Result<CUdeviceptr, String> {
+        if let Some(p) = self.pool.borrow_mut().get_mut(&bytes).and_then(|v| v.pop()) {
+            return Ok(p);
+        }
+        let cu = &self.gpu.cu;
+        let mut p = 0;
+        let mut r = unsafe { (cu.cuMemAlloc_v2)(&mut p, bytes.max(4)) };
+        if r != 0 {
+            // out of memory: give the cached blocks back and retry
+            self.sync()?;
+            for (_, v) in self.pool.borrow_mut().drain() {
+                for q in v {
+                    unsafe { (cu.cuMemFree_v2)(q) };
+                }
+            }
+            self.reserved.set(self.live.get());
+            r = unsafe { (cu.cuMemAlloc_v2)(&mut p, bytes.max(4)) };
+        }
+        ck(cu, r, &format!("cuMemAlloc {bytes} B (live {} MB)", self.live.get() >> 20))?;
+        self.reserved.set(self.reserved.get() + bytes);
+        Ok(p)
+    }
+
+    fn account(&self, bytes: isize) {
+        let l = (self.live.get() as isize + bytes) as usize;
+        self.live.set(l);
+        if l > self.peak.get() {
+            self.peak.set(l);
+        }
+    }
+
+    /// Uninitialised fp32 buffer of n elements.
+    pub fn alloc(&'static self, n: usize) -> Result<Buf, String> {
+        let ptr = self.raw_alloc(n * 4)?;
+        self.account((n * 4) as isize);
+        Ok(Buf { ptr, n, dev: self })
+    }
+
+    pub fn zeros(&'static self, n: usize) -> Result<Buf, String> {
+        let b = self.alloc(n)?;
+        self.fill(&b, 0.0)?;
+        Ok(b)
+    }
+
+    pub fn upload(&'static self, x: &[f32]) -> Result<Buf, String> {
+        let b = self.alloc(x.len())?;
+        b.write(x)?;
+        Ok(b)
+    }
+
+    pub fn upload_i32(&'static self, x: &[i32]) -> Result<IBuf, String> {
+        let ptr = self.raw_alloc(x.len() * 4)?;
+        self.account((x.len() * 4) as isize);
+        let b = IBuf { ptr, n: x.len(), dev: self };
+        self.htod(ptr, x.as_ptr() as *const c_void, x.len() * 4)?;
+        Ok(b)
+    }
+
+    /// Host to device copy in stream order, complete on return.  (A synchronous
+    /// cuMemcpyHtoD from pageable memory may return before its DMA lands, and
+    /// kernels on this non-blocking stream would not wait for it.)
+    fn htod(&self, dst: CUdeviceptr, src: *const c_void, bytes: usize) -> Result<(), String> {
+        let cu = &self.gpu.cu;
+        ck(cu, unsafe { (cu.cuMemcpyHtoDAsync_v2)(dst, src, bytes, self.stream) }, "HtoD")?;
+        self.sync()
+    }
+
+    pub fn sync(&self) -> Result<(), String> {
+        ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuStreamSynchronize)(self.stream) }, "cuStreamSynchronize")
+    }
+
+    fn func(&self, name: &'static str) -> Result<Handle, String> {
+        if let Some(f) = self.funcs.borrow().get(name) {
+            return Ok(*f);
+        }
+        let mut f = std::ptr::null_mut();
+        let c = CString::new(name).unwrap();
+        ck(&self.gpu.cu, unsafe { (self.gpu.cu.cuModuleGetFunction)(&mut f, self.module, c.as_ptr()) }, name)?;
+        self.funcs.borrow_mut().insert(name, f);
+        Ok(f)
+    }
+
+    pub fn launch(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A]) -> Result<(), String> {
+        let f = self.func(name)?;
+        let mut vals: Vec<u64> = args
+            .iter()
+            .map(|a| match *a {
+                A::P(p) => p,
+                A::I(i) => i as u32 as u64,
+                A::F(x) => x.to_bits() as u64,
+                A::L(l) => l as u64,
+            })
+            .collect();
+        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v as *mut u64 as *mut c_void).collect();
+        let cu = &self.gpu.cu;
+        ck(
+            cu,
+            unsafe {
+                (cu.cuLaunchKernel)(f, grid.0, grid.1, grid.2, block, 1, 1, 0, self.stream, ptrs.as_mut_ptr(), std::ptr::null_mut())
+            },
+            name,
+        )
+    }
+
+    /// Grid of at most 4096 blocks of 256 threads for a grid-stride loop over n.
+    pub fn grid1(n: usize) -> (u32, u32, u32) {
+        (n.div_ceil(256).clamp(1, 4096) as u32, 1, 1)
+    }
+
+    pub fn fill(&self, b: &Buf, v: f32) -> Result<(), String> {
+        self.launch("k_fill", Self::grid1(b.n), 256, &[A::P(b.ptr), A::L(b.n as i64), A::F(v)])
+    }
+
+    /// y (+)= s x
+    pub fn axpy(&self, x: &Buf, y: &Buf, s: f32, acc: bool) -> Result<(), String> {
+        assert_eq!(x.n, y.n);
+        self.launch("k_axpy", Self::grid1(x.n), 256, &[A::P(x.ptr), A::P(y.ptr), A::L(x.n as i64), A::F(s), A::I(acc as i32)])
+    }
+
+    /// Bytes on the device (e.g. a frozen Q4_0 matrix), in a buffer of whole floats.
+    pub fn upload_bytes(&'static self, x: &[u8]) -> Result<Buf, String> {
+        let b = self.alloc(x.len().div_ceil(4))?;
+        self.htod(b.ptr, x.as_ptr() as *const c_void, x.len())?;
+        Ok(b)
+    }
+
+    /// Batched GEMM C = alpha op(A) op(B) + beta C (see `Gm`).
+    pub fn gemm(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch) -> Result<(), String> {
+        self.gemm_x(m, n, k, a, b, c, alpha, beta, batch, 0)
+    }
+
+    /// `gemm` with B a GGUF Q4_0 matrix W (b.ld = its columns): B(k, n) = W[n][k]
+    /// when b.kc, else W[k][n].  A must be k-contiguous.
+    pub fn gemm_q4(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
+        assert!(a.kc, "gemm_q4: A must be k-contiguous");
+        self.gemm_x(m, n, k, a, b, c, alpha, beta, Batch::ONE, 1)
+    }
+
+    /// `gemm` with B a codebook matrix W[r][c] = scales[r][c / gs] cb[codes[r][c]]
+    /// (`ld` columns): B(k, n) = W[n][k] when `kc`, else W[k][n].
+    pub fn gemm_w(&self, m: usize, n: usize, k: usize, a: Gm, codes: u64, ld: usize, kc: bool, scales: u64, cb: u64, gs: usize, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
+        assert!(a.kc, "gemm_w: A must be k-contiguous");
+        let b = Gm { ptr: codes, ld, kc, so: scales as i64, si: cb as i64, div: gs };
+        self.gemm_x(m, n, k, a, b, c, alpha, beta, Batch::ONE, 2)
+    }
+
+    fn gemm_x(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch, bq: u8) -> Result<(), String> {
+        let name = match (a.kc, b.kc, bq) {
+            (true, true, 0) => "k_gemm_kk",
+            (true, false, 0) => "k_gemm_kn",
+            (false, true, 0) => "k_gemm_mk",
+            (false, false, 0) => "k_gemm_mn",
+            (_, true, 1) => "k_gemm_kq",
+            (_, false, 1) => "k_gemm_kqn",
+            (_, true, _) => "k_gemm_kw",
+            (_, false, _) => "k_gemm_kwn",
+        };
+        let z = batch.outer * batch.inner;
+        self.launch(
+            name,
+            (n.div_ceil(64) as u32, m.div_ceil(64) as u32, z as u32),
+            128,
+            &[
+                A::P(a.ptr),
+                A::P(b.ptr),
+                A::P(c.ptr),
+                A::I(m as i32),
+                A::I(n as i32),
+                A::I(k as i32),
+                A::I(a.ld as i32),
+                A::I(b.ld as i32),
+                A::I(c.ld as i32),
+                A::L(a.so),
+                A::L(a.si),
+                A::I(a.div as i32),
+                A::L(b.so),
+                A::L(b.si),
+                A::I(b.div as i32),
+                A::L(c.so),
+                A::L(c.si),
+                A::I(batch.inner as i32),
+                A::F(alpha),
+                A::F(beta),
+            ],
+        )
+    }
+}
+
+/// A GEMM operand: A(m, k) = A[m ld + k] when `kc` (k contiguous) else A[k ld + m];
+/// B(k, n) = B[n ld + k] when `kc` else B[k ld + n]; C(m, n) = C[m ld + n] (`kc`
+/// ignored).  Batch item z = zo inner + zi starts at zo so + (zi / div) si.
+#[derive(Clone, Copy)]
+pub struct Gm {
+    pub ptr: CUdeviceptr,
+    pub ld: usize,
+    pub kc: bool,
+    pub so: i64,
+    pub si: i64,
+    pub div: usize,
+}
+
+impl Gm {
+    pub fn new(ptr: CUdeviceptr, ld: usize, kc: bool) -> Gm {
+        Gm { ptr, ld, kc, so: 0, si: 0, div: 1 }
+    }
+    pub fn batch(mut self, so: usize, si: usize, div: usize) -> Gm {
+        self.so = so as i64;
+        self.si = si as i64;
+        self.div = div;
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Batch {
+    pub outer: usize,
+    pub inner: usize,
+}
+
+impl Batch {
+    pub const ONE: Batch = Batch { outer: 1, inner: 1 };
+}
+
+impl Buf {
+    pub fn write(&self, x: &[f32]) -> Result<(), String> {
+        assert_eq!(x.len(), self.n);
+        self.dev.htod(self.ptr, x.as_ptr() as *const c_void, x.len() * 4)
+    }
+    pub fn read(&self) -> Result<Vec<f32>, String> {
+        let mut v = vec![0f32; self.n];
+        self.dev.sync()?;
+        let cu = &self.dev.gpu.cu;
+        ck(cu, unsafe { (cu.cuMemcpyDtoH_v2)(v.as_mut_ptr() as *mut c_void, self.ptr, self.n * 4) }, "DtoH")?;
+        Ok(v)
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        self.dev.account(-((self.n * 4) as isize));
+        self.dev.pool.borrow_mut().entry(self.n * 4).or_default().push(self.ptr);
+    }
+}
+
+impl IBuf {
+    pub fn read(&self) -> Result<Vec<i32>, String> {
+        let mut v = vec![0i32; self.n];
+        self.dev.sync()?;
+        let cu = &self.dev.gpu.cu;
+        ck(cu, unsafe { (cu.cuMemcpyDtoH_v2)(v.as_mut_ptr() as *mut c_void, self.ptr, self.n * 4) }, "DtoH")?;
+        Ok(v)
+    }
+}
+
+impl Drop for IBuf {
+    fn drop(&mut self) {
+        self.dev.account(-((self.n * 4) as isize));
+        self.dev.pool.borrow_mut().entry(self.n * 4).or_default().push(self.ptr);
+    }
+}

@@ -1,0 +1,73 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.00s
+{"what":"latency","launch_sync_us":4.55,"graph1_sync_us":4.60,"graph5_sync_us":6.92,"graph20_sync_us":13.82,"graph5_device_us":3.69,"graph20_device_us":9.81,"per_node_device_us":0.408}
+{"what":"compute","sms":24,"fp32_simt_tflops":13.40,"fp16_tc_fp32acc_tflops":31.95}
+{"what":"read_bw","mib":2,"gb_s":784.9}
+{"what":"read_bw","mib":8,"gb_s":1275.6}
+{"what":"read_bw","mib":16,"gb_s":1427.1}
+{"what":"read_bw","mib":24,"gb_s":1466.5}
+{"what":"read_bw","mib":64,"gb_s":249.1}
+{"what":"read_bw","mib":256,"gb_s":250.1}
+{"what":"read_bw","mib":512,"gb_s":250.3}
+mlp_tiny done
+mlp_small done
+blk_tiny done
+blk_small done
+blk_med done
+blk_large done
+mlp_tiny done
+mlp_small done
+blk_tiny done
+blk_small done
+blk_med done
+blk_large done
+DONE
+## GPU ceilings
+{"what": "latency", "launch_sync_us": 4.55, "graph1_sync_us": 4.6, "graph5_sync_us": 6.92, "graph20_sync_us": 13.82, "graph5_device_us": 3.69, "graph20_device_us": 9.81, "per_node_device_us": 0.408}
+{"what": "compute", "sms": 24, "fp32_simt_tflops": 13.4, "fp16_tc_fp32acc_tflops": 31.95}
+read bandwidth GB/s by working set (MiB): {2: 784.9, 8: 1275.6, 16: 1427.1, 24: 1466.5, 64: 249.1, 256: 250.1, 512: 250.3}
+
+## GPU latency (median us, best of interleaved rounds)
+config     dtype  pt eager  pt graph   pt best      fpt  fpt dev  mega  speedup   S_max  S/Smax
+mlp_tiny   fp16       56.8      59.1      56.8     9.33     6.14     F     6.1x   12.3x    50%
+mlp_tiny   fp32       60.7      59.6      59.6    12.61     9.32     F     4.7x   12.8x    37%
+mlp_small  fp16       62.4      62.2      62.2    10.79     7.63     F     5.8x   12.5x    46%
+mlp_small  fp32       58.3      63.9      58.3    27.03    23.83     F     2.2x   10.9x    20%
+blk_tiny   fp16      120.3      63.1      63.1    13.46    10.36     T     4.7x   12.9x    36%
+blk_tiny   fp32      121.5      75.8      75.8    30.34    27.45     F     2.5x   14.7x    17%
+blk_small  fp16      129.7      81.5      81.5    22.83    19.96     F     3.6x   10.4x    34%
+blk_small  fp32      132.1     110.8     110.8    62.65    59.30     F     1.8x    9.0x    20%
+blk_med    fp16      194.7     259.8     194.7   189.06   182.41     F     1.0x    1.8x    57%
+blk_med    fp32      495.2     543.2     495.2   533.30   527.60     F     0.9x    2.0x    47%
+blk_large  fp16     2049.1    2133.6    2049.1  2246.77  2252.70     F     0.9x    1.2x    74%
+blk_large  fp32     6823.4    6953.7    6823.4  7353.09  7405.55     F     0.9x    1.7x    53%
+
+## fpt GPU ablation (median us)
+config     dtype     eager-like  unfused+graph   fused stream    fused graph    graph no-L2           mega
+mlp_tiny   fp16           21.44          13.60          11.41           9.40           9.68           9.53
+mlp_tiny   fp32           23.65          17.32          14.54          12.64          12.88          12.97
+mlp_small  fp16           21.39          15.17          12.43          10.78          10.71          11.32
+mlp_small  fp32           37.73          31.49          28.75          27.07          27.11          31.21
+blk_tiny   fp16           33.19          23.26          16.33          13.94          13.92          13.35
+blk_tiny   fp32           47.24          36.99          33.02          30.63          30.69          34.27
+blk_small  fp16           65.31          54.80          25.64          22.93          23.32          23.20
+blk_small  fp32           86.45          80.98          65.06          62.68          62.63          89.90
+blk_med    fp16          846.40         839.33         187.71         189.17         188.87         207.66
+blk_med    fp32          728.80         691.93         536.09         533.42         533.91         638.73
+blk_large  fp16        12397.66       12628.28        2226.62        2268.09        2227.61        2367.80
+blk_large  fp32        10085.41       10303.61        7193.46        7367.56        7141.41        8227.74
+
+## GPU memory (KiB): activations incl. input/output; total = + weights
+config     dtype  pt eager pt compile   fpt act act/eager  pt total fpt total tot/eager
+mlp_tiny   fp16     1025.1        nan       0.8       0%    1057.6      36.8       3%
+mlp_tiny   fp32     1025.2     8321.2       0.8       0%    1090.2      68.8       6%
+mlp_small  fp16     1036.0        nan      12.0       1%    1550.0     532.0      34%
+mlp_small  fp32     1048.0     8344.0      24.0       2%    2076.0    1056.0      51%
+blk_tiny   fp16     1068.0        nan      24.0       2%    1455.2     420.0      29%
+blk_tiny   fp32     1112.0     8376.0      48.0       4%    1886.5     828.0      44%
+blk_small  fp16     1376.0        nan     192.0      14%    2918.5    1748.0      60%
+blk_small  fp32     1728.0     8768.0     384.0      22%    4813.0    3476.0      72%
+blk_med    fp16     7168.0        nan    3072.0      43%   13325.0    9252.0      69%
+blk_med    fp32    14336.0    15488.0    6144.0      43%   26650.0   18468.0      69%
+blk_large  fp16    57344.0        nan   24576.0      43%   81946.0   49220.0      60%
+blk_large  fp32   114688.0    65664.0   49152.0      43%  163892.0   98372.0      60%
+exit 0

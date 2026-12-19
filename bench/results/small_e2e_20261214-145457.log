@@ -1,0 +1,37 @@
+
+```toml
+[dependencies]
+```
+
+## CHANGES WITH 2.0:
+
+```toml
+[dependencies]
+```
+
+## CHANGES WITH 2.0:
+
+```toml
+[dependencies]
+```
+
+## CHANGES WITH 2.0:
+
+``
+wrote models/small/rust29m.gguf
+/// ```
+/// use std::collections::HashMap;
+///
+/// let mut vec = vec![1, 2, 3];
+/// vec.extend([1, 2, 3]);
+/// assert_eq!(vec, [1, 2, 3]);
+/// ```
+#[stable(feature = "rust1", since = "1.0.0")]
+#[rustc_const_unstable(feature = "const_default", issue = "143894")]
+pub const trait DefaultExt {
+    /// Creates an empty `BinaryHeap` with at least the specified capacity.
+   
+output head TwoStage: 197 exact re-scores
+prompt 10 tok, TTFT 0.5 ms (18552 tok/s); generated 120 tok, 119 decode steps in 24.5 ms (4851.16 tok/s)
+== trainer ppl:  ppl 17.3907 (second halves, 5080 tokens), 20.9766 (all positions); 40 windows of 256, fp32 training model
+== engine ppl:   ppl 17.6437 (second halves, 5080 tokens), 21.3042 (all positions); 40 windows of 256 in 0.1 s (180189 tok/s), kv fp16

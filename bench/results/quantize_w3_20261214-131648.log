@@ -1,0 +1,6 @@
+calibration: 32 windows of 2048 tokens; weights [3, 3, 3, 3], group 128, rotated
+[   90.4 s] layer  0: calibration 41.0 s, gptq 49.4 s
+[  139.2 s] layer  1: calibration 41.0 s, gptq 48.8 s
+[  230.8 s] layer  2: calibration 41.1 s, gptq 50.5 s
+[  278.4 s] layer  3: calibration 41.1 s, gptq 47.6 s
+[  369.8 s] layer  4: calibration 41.0 s, gptq 50.3 s

@@ -1,0 +1,157 @@
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 4  graph true  NVRTC 862 ms  autotune 1 ms
+  k0  gemm+bias+gelu [1x64x64]                 tc 16x32 w1x2 s4       grid [2, 1, 1] x 64  smem 15488  regs 35  local 0 B
+  k1  gemm+bias+gelu [1x64x64]                 tc 16x32 w1x2 s4       grid [2, 1, 1] x 64  smem 15488  regs 35  local 0 B
+  k2  gemm+bias+gelu [1x64x64]                 tc 16x32 w1x2 s4       grid [2, 1, 1] x 64  smem 15488  regs 35  local 0 B
+  k3  gemm+bias+gelu [1x64x64]                 tc 16x32 w1x2 s4       grid [2, 1, 1] x 64  smem 15488  regs 35  local 0 B
+device arena 37632 B = weights 33792 B + activations 768 B (lower bound 768 B, no-reuse 1280 B, in-place merges 0); L2 window 33792 B
+  k0       1.95 us         4 GFLOPS  gemm+bias+gelu [1x64x64]
+  k1       1.93 us         4 GFLOPS  gemm+bias+gelu [1x64x64]
+  k2       1.94 us         4 GFLOPS  gemm+bias+gelu [1x64x64]
+  k3       1.95 us         4 GFLOPS  gemm+bias+gelu [1x64x64]
+  sum     7.76 us   graph replay (device) 6.14 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 4  graph true  NVRTC 334 ms  autotune 0 ms
+  k0  gemm+bias+gelu [1x64x64]                 simt 32x32             grid [2, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k1  gemm+bias+gelu [1x64x64]                 simt 32x32             grid [2, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k2  gemm+bias+gelu [1x64x64]                 simt 32x32             grid [2, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k3  gemm+bias+gelu [1x64x64]                 simt 32x32             grid [2, 1, 1] x 256 smem 11520  regs 40  local 0 B
+device arena 70400 B = weights 66560 B + activations 768 B (lower bound 768 B, no-reuse 1280 B, in-place merges 0); L2 window 66560 B
+  k0       2.79 us         3 GFLOPS  gemm+bias+gelu [1x64x64]
+  k1       2.75 us         3 GFLOPS  gemm+bias+gelu [1x64x64]
+  k2       2.76 us         3 GFLOPS  gemm+bias+gelu [1x64x64]
+  k3       2.75 us         3 GFLOPS  gemm+bias+gelu [1x64x64]
+  sum    11.05 us   graph replay (device) 9.32 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 4  graph true  NVRTC 1264 ms  autotune 1 ms
+  k0  gemm+bias+gelu [8x256x256]               tc 16x32 w1x2 s4       grid [8, 1, 1] x 64  smem 15488  regs 56  local 0 B
+  k1  gemm+bias+gelu [8x256x256]               tc 16x32 w1x2 s4       grid [8, 1, 1] x 64  smem 15488  regs 56  local 0 B
+  k2  gemm+bias+gelu [8x256x256]               tc 16x32 w1x2 s4       grid [8, 1, 1] x 64  smem 15488  regs 56  local 0 B
+  k3  gemm+bias+gelu [8x256x256]               tc 16x32 w1x2 s4       grid [8, 1, 1] x 64  smem 15488  regs 56  local 0 B
+device arena 544768 B = weights 528384 B + activations 12288 B (lower bound 12288 B, no-reuse 20480 B, in-place merges 0); L2 window 528384 B
+  k0       2.31 us       453 GFLOPS  gemm+bias+gelu [8x256x256]
+  k1       2.31 us       453 GFLOPS  gemm+bias+gelu [8x256x256]
+  k2       2.31 us       453 GFLOPS  gemm+bias+gelu [8x256x256]
+  k3       2.31 us       453 GFLOPS  gemm+bias+gelu [8x256x256]
+  sum     9.26 us   graph replay (device) 7.66 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 4  graph true  NVRTC 311 ms  autotune 0 ms
+  k0  gemm+bias+gelu [8x256x256]               simt 32x32             grid [8, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k1  gemm+bias+gelu [8x256x256]               simt 32x32             grid [8, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k2  gemm+bias+gelu [8x256x256]               simt 32x32             grid [8, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k3  gemm+bias+gelu [8x256x256]               simt 32x32             grid [8, 1, 1] x 256 smem 11520  regs 40  local 0 B
+device arena 1081344 B = weights 1052672 B + activations 24576 B (lower bound 24576 B, no-reuse 40960 B, in-place merges 0); L2 window 1052672 B
+  k0       6.47 us       162 GFLOPS  gemm+bias+gelu [8x256x256]
+  k1       6.41 us       164 GFLOPS  gemm+bias+gelu [8x256x256]
+  k2       6.41 us       164 GFLOPS  gemm+bias+gelu [8x256x256]
+  k3       6.39 us       164 GFLOPS  gemm+bias+gelu [8x256x256]
+  sum    25.67 us   graph replay (device) 23.86 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 5  graph true  NVRTC 1567 ms  autotune 1 ms
+  persistent megakernel: grid 8 x 128, smem 25728 B, regs 128, local 0 B (graph 13.93 us vs mega 13.11 us at compile)
+  step0  ln+gemm+bias [16x384x128]                mega 16x64
+  step1  flash_attn causal [B1 S16 H4 Dh32]       mega tc 4 warps
+  step2  gemm+bias+res [16x128x128]               mega 16x64
+  step3  ln+gemm+bias+gelu [16x512x128]           mega 16x64
+  step4  gemm+bias+res [16x128x512]               mega 16x64
+device arena 430080 B = weights 401408 B + activations 24576 B (lower bound 24576 B, no-reuse 45056 B, in-place merges 2); L2 window 401408 B
+  k0      13.29 us       118 GFLOPS  ln+gemm+bias [16x384x128]
+  sum    13.29 us   graph replay (device) 13.13 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 5  graph true  NVRTC 620 ms  autotune 0 ms
+  k0  ln+gemm+bias [16x384x128]                simt 32x32             grid [12, 1, 1] x 256 smem 11520  regs 48  local 0 B
+  k1  flash_attn causal [B1 S16 H4 Dh32]       simt 64x64             grid [4, 1, 1] x 256 smem 44032  regs 64  local 0 B
+  k2  gemm+bias+res [16x128x128]               simt 32x32             grid [4, 1, 1] x 256 smem 11520  regs 40  local 0 B
+  k3  ln+gemm+bias+gelu [16x512x128]           simt 32x32             grid [16, 1, 1] x 256 smem 11520  regs 48  local 0 B
+  k4  gemm+bias+res [16x128x512]               simt 32x32             grid [4, 1, 1] x 256 smem 11520  regs 40  local 0 B
+device arena 847872 B = weights 794624 B + activations 49152 B (lower bound 49152 B, no-reuse 90112 B, in-place merges 2); L2 window 794624 B
+  k0       4.90 us       321 GFLOPS  ln+gemm+bias [16x384x128]
+  k1       4.42 us        16 GFLOPS  flash_attn causal [B1 S16 H4 Dh32]
+  k2       4.16 us       126 GFLOPS  gemm+bias+res [16x128x128]
+  k3       5.10 us       411 GFLOPS  ln+gemm+bias+gelu [16x512x128]
+  k4      11.16 us       188 GFLOPS  gemm+bias+res [16x128x512]
+  sum    29.74 us   graph replay (device) 27.42 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 5  graph true  NVRTC 2372 ms  autotune 4 ms
+  k0  ln+gemm+bias [64x768x256]                tc 16x64 w1x2 s4       grid [12, 4, 1] x 64  smem 25728  regs 70  local 0 B
+  k1  flash_attn causal [B1 S64 H4 Dh64]       tc 2 warps             grid [4, 1, 2] x 64  smem 41472  regs 134 local 0 B
+  k2  gemm+bias+res [64x256x256]               tc 16x32 w1x2 s4       grid [8, 4, 1] x 64  smem 15488  regs 56  local 0 B
+  k3  ln+gemm+bias+gelu [64x1024x256]          tc 16x32 w1x2 s4       grid [32, 4, 1] x 64  smem 15488  regs 48  local 0 B
+  k4  gemm+bias+res [64x256x1024]              tc 16x32 w1x2 s4       grid [8, 4, 1] x 64  smem 15488  regs 50  local 0 B
+device arena 1789952 B = weights 1589248 B + activations 196608 B (lower bound 196608 B, no-reuse 360448 B, in-place merges 2); L2 window 1589248 B
+  k0       4.96 us      5078 GFLOPS  ln+gemm+bias [64x768x256]
+  k1       3.93 us       542 GFLOPS  flash_attn causal [B1 S64 H4 Dh64]
+  k2       3.65 us      2301 GFLOPS  gemm+bias+res [64x256x256]
+  k3       7.56 us      4440 GFLOPS  ln+gemm+bias+gelu [64x1024x256]
+  k4       7.23 us      4641 GFLOPS  gemm+bias+res [64x256x1024]
+  sum    27.32 us   graph replay (device) 24.74 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 5  graph true  NVRTC 1443 ms  autotune 4 ms
+  k0  ln+gemm+bias [64x768x256]                simt 32x32             grid [24, 2, 1] x 256 smem 11520  regs 48  local 0 B
+  k1  flash_attn causal [B1 S64 H4 Dh64]       simt 64x64             grid [4, 1, 1] x 256 smem 69632  regs 64  local 0 B
+  k2  gemm+bias+res [64x256x256]               simt 32x32             grid [8, 2, 1] x 256 smem 11520  regs 40  local 0 B
+  k3  ln+gemm+bias+gelu [64x1024x256]          simt 64x64             grid [16, 1, 1] x 256 smem 19968  regs 63  local 0 B
+  k4  gemm+bias+res [64x256x1024]              simt 32x32             grid [8, 2, 1] x 256 smem 11520  regs 40  local 0 B
+device arena 3559424 B = weights 3162112 B + activations 393216 B (lower bound 393216 B, no-reuse 720896 B, in-place merges 2); L2 window 3162112 B
+  k0      12.21 us      2062 GFLOPS  ln+gemm+bias [64x768x256]
+  k1       8.07 us       264 GFLOPS  flash_attn causal [B1 S64 H4 Dh64]
+  k2       6.70 us      1253 GFLOPS  gemm+bias+res [64x256x256]
+  k3      13.54 us      2479 GFLOPS  ln+gemm+bias+gelu [64x1024x256]
+  k4      20.87 us      1608 GFLOPS  gemm+bias+res [64x256x1024]
+  sum    61.38 us   graph replay (device) 59.13 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 5  graph true  NVRTC 3208 ms  autotune 31 ms
+  k0  ln+gemm+bias [512x1536x512]              tc 64x128 w2x4 s3      grid [12, 8, 1] x 256 smem 46592  regs 79  local 0 B
+  k1  flash_attn causal [B4 S128 H8 Dh64]      tc 4 warps             grid [8, 4, 2] x 128 smem 46080  regs 134 local 0 B
+  k2  gemm+bias+res [512x512x512]              tc 64x128 w2x4 s3      grid [4, 8, 1] x 256 smem 46592  regs 74  local 0 B
+  k3  ln+gemm+bias+gelu [512x2048x512]         tc 64x128 w2x4 s3      grid [16, 8, 1] x 256 smem 46592  regs 79  local 0 B
+  k4  gemm+bias+res [512x512x2048]             tc 64x64 w2x2 s4       grid [8, 8, 1] x 128 smem 41472  regs 72  local 0 B
+device arena 9474048 B = weights 6324224 B + activations 3145728 B (lower bound 3145728 B, no-reuse 5767168 B, in-place merges 2); L2 window 6324224 B
+  k0      48.48 us     16612 GFLOPS  ln+gemm+bias [512x1536x512]
+  k1      11.16 us      6059 GFLOPS  flash_attn causal [B4 S128 H8 Dh64]
+  k2      26.26 us     10224 GFLOPS  gemm+bias+res [512x512x512]
+  k3      72.52 us     14806 GFLOPS  ln+gemm+bias+gelu [512x2048x512]
+  k4      76.91 us     13962 GFLOPS  gemm+bias+res [512x512x2048]
+  sum   235.32 us   graph replay (device) 231.83 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 5  graph true  NVRTC 4084 ms  autotune 55 ms
+  k0  ln+gemm+bias [512x1536x512]              simt 128x64            grid [24, 4, 1] x 256 smem 28672  regs 97  local 0 B
+  k1  flash_attn causal [B4 S128 H8 Dh64]      simt 64x64             grid [8, 4, 2] x 256 smem 69632  regs 64  local 0 B
+  k2  gemm+bias+res [512x512x512]              simt 128x64            grid [8, 4, 1] x 256 smem 28672  regs 89  local 0 B
+  k3  ln+gemm+bias+gelu [512x2048x512]         simt 128x64            grid [32, 4, 1] x 256 smem 28672  regs 97  local 0 B
+  k4  gemm+bias+res [512x512x2048]             simt 128x64            grid [8, 4, 1] x 256 smem 28672  regs 89  local 0 B
+device arena 18911232 B = weights 12615680 B + activations 6291456 B (lower bound 6291456 B, no-reuse 11534336 B, in-place merges 2); L2 window 12615680 B
+  k0     137.20 us      5870 GFLOPS  ln+gemm+bias [512x1536x512]
+  k1      35.88 us      1885 GFLOPS  flash_attn causal [B4 S128 H8 Dh64]
+  k2      63.43 us      4232 GFLOPS  gemm+bias+res [512x512x512]
+  k3     203.63 us      5273 GFLOPS  ln+gemm+bias+gelu [512x2048x512]
+  k4     230.42 us      4660 GFLOPS  gemm+bias+res [512x512x2048]
+  sum   670.56 us   graph replay (device) 668.22 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F16  kernels 5  graph true  NVRTC 3456 ms  autotune 341 ms
+  k0  ln+gemm+bias [2048x3072x1024]            tc 64x128 w2x4 s3      grid [24, 32, 1] x 256 smem 46592  regs 79  local 0 B
+  k1  flash_attn causal [B8 S256 H16 Dh64]     tc 4 warps             grid [16, 8, 4] x 128 smem 46080  regs 134 local 0 B
+  k2  gemm+bias+res [2048x1024x1024]           tc 64x128 w2x4 s3      grid [8, 32, 1] x 256 smem 46592  regs 74  local 0 B
+  k3  ln+gemm+bias+gelu [2048x4096x1024]       tc 64x128 w2x4 s3      grid [32, 32, 1] x 256 smem 46592  regs 79  local 0 B
+  k4  gemm+bias+res [2048x1024x4096]           tc 64x128 w2x4 s3      grid [8, 32, 1] x 256 smem 46592  regs 74  local 0 B
+device arena 50401280 B = weights 25231360 B + activations 25165824 B (lower bound 25165824 B, no-reuse 46137344 B, in-place merges 2); L2 window 25231360 B
+  k0     519.68 us     24794 GFLOPS  ln+gemm+bias [2048x3072x1024]
+  k1      63.55 us     16962 GFLOPS  flash_attn causal [B8 S256 H16 Dh64]
+  k2     189.28 us     22692 GFLOPS  gemm+bias+res [2048x1024x1024]
+  k3     705.93 us     24337 GFLOPS  ln+gemm+bias+gelu [2048x4096x1024]
+  k4     700.66 us     24519 GFLOPS  gemm+bias+res [2048x1024x4096]
+  sum  2179.10 us   graph replay (device) 2205.51 us
+GPU sm_89  24 SMs  L2 32768 KiB (persisting max 22528 KiB, window max 131068 KiB)
+precision F32  kernels 5  graph true  NVRTC 4418 ms  autotune 612 ms
+  k0  ln+gemm+bias [2048x3072x1024]            simt 128x64            grid [48, 16, 1] x 256 smem 28672  regs 97  local 0 B
+  k1  flash_attn causal [B8 S256 H16 Dh64]     simt 64x64             grid [16, 8, 4] x 256 smem 69632  regs 64  local 0 B
+  k2  gemm+bias+res [2048x1024x1024]           simt 128x64            grid [16, 16, 1] x 256 smem 28672  regs 89  local 0 B
+  k3  ln+gemm+bias+gelu [2048x4096x1024]       simt 128x64            grid [64, 16, 1] x 256 smem 28672  regs 97  local 0 B
+  k4  gemm+bias+res [2048x1024x4096]           simt 128x64            grid [16, 16, 1] x 256 smem 28672  regs 89  local 0 B
+device arena 100732928 B = weights 50397184 B + activations 50331648 B (lower bound 50331648 B, no-reuse 92274688 B, in-place merges 2); L2 window 50397184 B
+  k0    1683.09 us      7656 GFLOPS  ln+gemm+bias [2048x3072x1024]
+  k1     366.08 us      2945 GFLOPS  flash_attn causal [B8 S256 H16 Dh64]
+  k2     523.78 us      8200 GFLOPS  gemm+bias+res [2048x1024x1024]
+  k3    2219.58 us      7740 GFLOPS  ln+gemm+bias+gelu [2048x4096x1024]
+  k4    2174.94 us      7899 GFLOPS  gemm+bias+res [2048x1024x4096]
+  sum  6967.46 us   graph replay (device) 7474.34 us

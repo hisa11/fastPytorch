@@ -1,0 +1,18 @@
+[package]
+name = "fpt"
+version = "0.1.0"
+edition = "2024"
+description = "fastPytorch: fused, statically-planned deep-learning inference runtime (research)"
+
+# Zero external dependencies on purpose: libc / CUDA are reached through raw FFI.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 3

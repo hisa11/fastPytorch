@@ -1,0 +1,516 @@
+== fpt-batch16-kv8 start 23:07:24, GPU 41, 210 MHz, 2.72 W
+Meta Llama 3.1 8B Instruct: weights 4.22 GB, KV 2.44 GB (16 slots x 2186 positions, int8), host 2.10 GB
+[   17.3 s] req   0 ( 0): prompt   866 tok, prefill   537.1 ms, gen  256 tok in   17.3 s
+[   17.3 s] req   1 ( 1): prompt   538 tok, prefill   347.5 ms, gen  256 tok in   16.8 s
+[   17.3 s] req   2 ( 2): prompt  1673 tok, prefill   999.3 ms, gen  256 tok in   16.4 s
+[   17.3 s] req   3 ( 3): prompt  1329 tok, prefill   784.8 ms, gen  256 tok in   15.4 s
+[   17.3 s] req   4 ( 4): prompt  1587 tok, prefill   938.3 ms, gen  256 tok in   14.6 s
+[   17.3 s] req   5 ( 5): prompt   982 tok, prefill   585.2 ms, gen  256 tok in   13.7 s
+[   17.3 s] req   6 ( 6): prompt   927 tok, prefill   544.4 ms, gen  256 tok in   13.1 s
+[   17.3 s] req   7 ( 7): prompt   624 tok, prefill   367.6 ms, gen  256 tok in   12.6 s
+[   17.3 s] req   8 ( 8): prompt  1243 tok, prefill   735.9 ms, gen  256 tok in   12.2 s
+[   17.3 s] req   9 ( 9): prompt   937 tok, prefill   544.6 ms, gen  256 tok in   11.5 s
+[   17.3 s] req  10 (10): prompt  1658 tok, prefill   971.9 ms, gen  256 tok in   10.9 s
+[   17.3 s] req  11 (11): prompt  1212 tok, prefill   695.5 ms, gen  256 tok in   10.0 s
+[   17.3 s] req  12 (12): prompt  1052 tok, prefill   652.1 ms, gen  256 tok in    9.3 s
+[   17.3 s] req  13 (13): prompt   982 tok, prefill   585.4 ms, gen  256 tok in    8.6 s
+[   17.3 s] req  14 (14): prompt   560 tok, prefill   358.3 ms, gen  256 tok in    8.0 s
+[   17.3 s] req  15 (15): prompt  1586 tok, prefill   938.6 ms, gen  256 tok in    7.7 s
+[   36.6 s] req  16 (16): prompt  1516 tok, prefill   889.0 ms, gen  256 tok in   19.3 s
+[   36.6 s] req  17 (17): prompt   657 tok, prefill   395.9 ms, gen  256 tok in   18.4 s
+[   36.6 s] req  18 (18): prompt  1837 tok, prefill  1091.5 ms, gen  256 tok in   18.0 s
+[   36.6 s] req  19 (19): prompt  1529 tok, prefill   891.0 ms, gen  256 tok in   17.0 s
+[   36.6 s] req  20 (20): prompt  1535 tok, prefill   891.0 ms, gen  256 tok in   16.1 s
+[   36.6 s] req  21 (21): prompt  1594 tok, prefill   938.6 ms, gen  256 tok in   15.2 s
+[   36.6 s] req  22 (22): prompt  1526 tok, prefill   890.9 ms, gen  256 tok in   14.2 s
+[   36.6 s] req  23 (23): prompt   644 tok, prefill   395.1 ms, gen  256 tok in   13.3 s
+[   36.6 s] req  24 (24): prompt  1292 tok, prefill   776.7 ms, gen  256 tok in   13.0 s
+[   36.6 s] req  25 (25): prompt  1407 tok, prefill   818.0 ms, gen  256 tok in   12.2 s
+[   36.6 s] req  26 (26): prompt  1421 tok, prefill   845.6 ms, gen  256 tok in   11.4 s
+[   36.6 s] req  27 (27): prompt   993 tok, prefill   585.6 ms, gen  256 tok in   10.5 s
+[   36.6 s] req  28 (28): prompt  1538 tok, prefill   908.6 ms, gen  256 tok in    9.9 s
+[   36.6 s] req  29 (29): prompt  1391 tok, prefill   817.8 ms, gen  256 tok in    9.0 s
+[   36.6 s] req  30 (30): prompt   667 tok, prefill   396.0 ms, gen  256 tok in    8.2 s
+[   36.6 s] req  31 (31): prompt  1321 tok, prefill   783.1 ms, gen  256 tok in    7.8 s
+[   55.5 s] req  32 (32): prompt  1123 tok, prefill   669.4 ms, gen  256 tok in   18.8 s
+[   55.5 s] req  33 (33): prompt  1360 tok, prefill   820.3 ms, gen  256 tok in   18.2 s
+[   55.5 s] req  34 (34): prompt  1415 tok, prefill   850.2 ms, gen  256 tok in   17.3 s
+[   55.5 s] req  35 (35): prompt  1221 tok, prefill   739.9 ms, gen  256 tok in   16.5 s
+[   55.5 s] req  36 (36): prompt  1316 tok, prefill   820.1 ms, gen  256 tok in   15.8 s
+[   55.5 s] req  37 (37): prompt  1505 tok, prefill   893.7 ms, gen  256 tok in   14.9 s
+[   55.5 s] req  38 (38): prompt  1482 tok, prefill   893.3 ms, gen  256 tok in   14.0 s
+[   55.5 s] req  39 (39): prompt  1866 tok, prefill  1131.0 ms, gen  256 tok in   13.1 s
+[   55.5 s] req  40 ( 0): prompt   866 tok, prefill   518.5 ms, gen  256 tok in   12.0 s
+[   55.5 s] req  41 ( 1): prompt   538 tok, prefill   349.7 ms, gen  256 tok in   11.5 s
+[   55.5 s] req  42 ( 2): prompt  1673 tok, prefill  1004.8 ms, gen  256 tok in   11.2 s
+[   55.5 s] req  43 ( 3): prompt  1329 tok, prefill   789.2 ms, gen  256 tok in   10.1 s
+[   55.5 s] req  44 ( 4): prompt  1587 tok, prefill   943.5 ms, gen  256 tok in    9.4 s
+[   55.5 s] req  45 ( 5): prompt   982 tok, prefill   588.5 ms, gen  256 tok in    8.4 s
+[   55.5 s] req  46 ( 6): prompt   927 tok, prefill   547.5 ms, gen  256 tok in    7.8 s
+[   55.5 s] req  47 ( 7): prompt   624 tok, prefill   369.4 ms, gen  256 tok in    7.3 s
+[   74.4 s] req  48 ( 8): prompt  1243 tok, prefill   740.0 ms, gen  256 tok in   18.9 s
+[   74.4 s] req  49 ( 9): prompt   937 tok, prefill   547.6 ms, gen  256 tok in   18.1 s
+[   74.4 s] req  50 (10): prompt  1658 tok, prefill   977.0 ms, gen  256 tok in   17.6 s
+[   74.4 s] req  51 (11): prompt  1212 tok, prefill   699.1 ms, gen  256 tok in   16.6 s
+[   74.4 s] req  52 (12): prompt  1052 tok, prefill   655.2 ms, gen  256 tok in   15.9 s
+[   74.4 s] req  53 (13): prompt   982 tok, prefill   588.5 ms, gen  256 tok in   15.3 s
+[   74.4 s] req  54 (14): prompt   560 tok, prefill   359.9 ms, gen  256 tok in   14.7 s
+[   74.4 s] req  55 (15): prompt  1586 tok, prefill   943.5 ms, gen  256 tok in   14.3 s
+[   74.4 s] req  56 (16): prompt  1516 tok, prefill   893.7 ms, gen  256 tok in   13.4 s
+[   74.4 s] req  57 (17): prompt   657 tok, prefill   398.1 ms, gen  256 tok in   12.5 s
+[   74.4 s] req  58 (18): prompt  1837 tok, prefill  1097.3 ms, gen  256 tok in   12.1 s
+[   74.4 s] req  59 (19): prompt  1529 tok, prefill   895.8 ms, gen  256 tok in   11.0 s
+[   74.4 s] req  60 (20): prompt  1535 tok, prefill   895.7 ms, gen  256 tok in   10.1 s
+[   74.4 s] req  61 (21): prompt  1594 tok, prefill   943.6 ms, gen  256 tok in    9.2 s
+[   74.4 s] req  62 (22): prompt  1526 tok, prefill   895.7 ms, gen  256 tok in    8.2 s
+[   74.4 s] req  63 (23): prompt   644 tok, prefill   397.2 ms, gen  256 tok in    7.3 s
+[   94.2 s] req  64 (24): prompt  1292 tok, prefill   780.7 ms, gen  256 tok in   19.9 s
+[   94.2 s] req  65 (25): prompt  1407 tok, prefill   822.2 ms, gen  256 tok in   19.1 s
+[   94.2 s] req  66 (26): prompt  1421 tok, prefill   850.1 ms, gen  256 tok in   18.3 s
+[   94.2 s] req  67 (27): prompt   993 tok, prefill   588.7 ms, gen  256 tok in   17.4 s
+[   94.2 s] req  68 (28): prompt  1538 tok, prefill   913.2 ms, gen  256 tok in   16.8 s
+[   94.2 s] req  69 (29): prompt  1391 tok, prefill   822.3 ms, gen  256 tok in   15.9 s
+[   94.2 s] req  70 (30): prompt   667 tok, prefill   398.1 ms, gen  256 tok in   15.1 s
+[   94.2 s] req  71 (31): prompt  1321 tok, prefill   787.2 ms, gen  256 tok in   14.7 s
+[   94.2 s] req  72 (32): prompt  1123 tok, prefill   669.3 ms, gen  256 tok in   13.9 s
+[   94.2 s] req  73 (33): prompt  1360 tok, prefill   820.4 ms, gen  256 tok in   13.2 s
+[   94.2 s] req  74 (34): prompt  1415 tok, prefill   850.1 ms, gen  256 tok in   12.4 s
+[   94.2 s] req  75 (35): prompt  1221 tok, prefill   739.9 ms, gen  256 tok in   11.6 s
+[   94.2 s] req  76 (36): prompt  1316 tok, prefill   820.2 ms, gen  256 tok in   10.8 s
+[   94.2 s] req  77 (37): prompt  1505 tok, prefill   893.7 ms, gen  256 tok in   10.0 s
+[   94.2 s] req  78 (38): prompt  1482 tok, prefill   893.2 ms, gen  256 tok in    9.1 s
+[   94.2 s] req  79 (39): prompt  1866 tok, prefill  1131.0 ms, gen  256 tok in    8.2 s
+[  111.6 s] req  80 ( 0): prompt   866 tok, prefill   518.5 ms, gen  256 tok in   17.4 s
+[  111.6 s] req  81 ( 1): prompt   538 tok, prefill   349.6 ms, gen  256 tok in   16.8 s
+[  111.6 s] req  82 ( 2): prompt  1673 tok, prefill  1005.0 ms, gen  256 tok in   16.5 s
+[  111.6 s] req  83 ( 3): prompt  1329 tok, prefill   789.2 ms, gen  256 tok in   15.5 s
+[  111.6 s] req  84 ( 4): prompt  1587 tok, prefill   943.7 ms, gen  256 tok in   14.7 s
+[  111.6 s] req  85 ( 5): prompt   982 tok, prefill   588.6 ms, gen  256 tok in   13.7 s
+[  111.6 s] req  86 ( 6): prompt   927 tok, prefill   547.6 ms, gen  256 tok in   13.2 s
+[  111.6 s] req  87 ( 7): prompt   624 tok, prefill   369.4 ms, gen  256 tok in   12.6 s
+[  111.6 s] req  88 ( 8): prompt  1243 tok, prefill   740.2 ms, gen  256 tok in   12.2 s
+[  111.6 s] req  89 ( 9): prompt   937 tok, prefill   547.7 ms, gen  256 tok in   11.5 s
+[  111.6 s] req  90 (10): prompt  1658 tok, prefill   977.2 ms, gen  256 tok in   11.0 s
+[  111.6 s] req  91 (11): prompt  1212 tok, prefill   699.3 ms, gen  256 tok in   10.0 s
+[  111.6 s] req  92 (12): prompt  1052 tok, prefill   655.4 ms, gen  256 tok in    9.3 s
+[  111.6 s] req  93 (13): prompt   982 tok, prefill   588.6 ms, gen  256 tok in    8.6 s
+[  111.6 s] req  94 (14): prompt   560 tok, prefill   360.0 ms, gen  256 tok in    8.0 s
+[  111.6 s] req  95 (15): prompt  1586 tok, prefill   943.7 ms, gen  256 tok in    7.7 s
+[  131.0 s] req  96 (16): prompt  1516 tok, prefill   893.9 ms, gen  256 tok in   19.4 s
+[  131.0 s] req  97 (17): prompt   657 tok, prefill   398.2 ms, gen  256 tok in   18.5 s
+[  131.0 s] req  98 (18): prompt  1837 tok, prefill  1097.5 ms, gen  256 tok in   18.1 s
+[  131.0 s] req  99 (19): prompt  1529 tok, prefill   895.9 ms, gen  256 tok in   17.0 s
+[  131.0 s] req 100 (20): prompt  1535 tok, prefill   896.0 ms, gen  256 tok in   16.1 s
+[  131.0 s] req 101 (21): prompt  1594 tok, prefill   943.7 ms, gen  256 tok in   15.2 s
+[  131.0 s] req 102 (22): prompt  1526 tok, prefill   895.8 ms, gen  256 tok in   14.3 s
+[  131.0 s] req 103 (23): prompt   644 tok, prefill   397.3 ms, gen  256 tok in   13.4 s
+[  131.0 s] req 104 (24): prompt  1292 tok, prefill   780.8 ms, gen  256 tok in   13.0 s
+[  131.0 s] req 105 (25): prompt  1407 tok, prefill   822.4 ms, gen  256 tok in   12.2 s
+[  131.0 s] req 106 (26): prompt  1421 tok, prefill   850.2 ms, gen  256 tok in   11.4 s
+[  131.0 s] req 107 (27): prompt   993 tok, prefill   588.8 ms, gen  256 tok in   10.5 s
+[  131.0 s] req 108 (28): prompt  1538 tok, prefill   913.5 ms, gen  256 tok in    9.9 s
+[  131.0 s] req 109 (29): prompt  1391 tok, prefill   822.4 ms, gen  256 tok in    9.0 s
+[  131.0 s] req 110 (30): prompt   667 tok, prefill   398.1 ms, gen  256 tok in    8.2 s
+[  131.0 s] req 111 (31): prompt  1321 tok, prefill   787.4 ms, gen  256 tok in    7.8 s
+[  149.8 s] req 112 (32): prompt  1123 tok, prefill   669.5 ms, gen  256 tok in   18.8 s
+[  149.8 s] req 113 (33): prompt  1360 tok, prefill   820.5 ms, gen  256 tok in   18.2 s
+[  149.8 s] req 114 (34): prompt  1415 tok, prefill   850.1 ms, gen  256 tok in   17.3 s
+[  149.8 s] req 115 (35): prompt  1221 tok, prefill   739.9 ms, gen  256 tok in   16.5 s
+[  149.8 s] req 116 (36): prompt  1316 tok, prefill   820.2 ms, gen  256 tok in   15.8 s
+[  149.8 s] req 117 (37): prompt  1505 tok, prefill   893.8 ms, gen  256 tok in   14.9 s
+[  149.8 s] req 118 (38): prompt  1482 tok, prefill   893.4 ms, gen  256 tok in   14.0 s
+[  149.8 s] req 119 (39): prompt  1866 tok, prefill  1131.1 ms, gen  256 tok in   13.2 s
+[  149.8 s] req 120 ( 0): prompt   866 tok, prefill   518.5 ms, gen  256 tok in   12.0 s
+[  149.8 s] req 121 ( 1): prompt   538 tok, prefill   349.6 ms, gen  256 tok in   11.5 s
+[  149.8 s] req 122 ( 2): prompt  1673 tok, prefill  1004.9 ms, gen  256 tok in   11.2 s
+[  149.8 s] req 123 ( 3): prompt  1329 tok, prefill   789.3 ms, gen  256 tok in   10.1 s
+[  149.8 s] req 124 ( 4): prompt  1587 tok, prefill   943.8 ms, gen  256 tok in    9.4 s
+[  149.8 s] req 125 ( 5): prompt   982 tok, prefill   588.6 ms, gen  256 tok in    8.4 s
+[  149.8 s] req 126 ( 6): prompt   927 tok, prefill   547.6 ms, gen  256 tok in    7.8 s
+[  149.8 s] req 127 ( 7): prompt   624 tok, prefill   369.5 ms, gen  256 tok in    7.3 s
+[  168.7 s] req 128 ( 8): prompt  1243 tok, prefill   740.1 ms, gen  256 tok in   18.9 s
+[  168.7 s] req 129 ( 9): prompt   937 tok, prefill   547.7 ms, gen  256 tok in   18.1 s
+[  168.7 s] req 130 (10): prompt  1658 tok, prefill   977.1 ms, gen  256 tok in   17.6 s
+[  168.7 s] req 131 (11): prompt  1212 tok, prefill   699.2 ms, gen  256 tok in   16.6 s
+[  168.7 s] req 132 (12): prompt  1052 tok, prefill   655.5 ms, gen  256 tok in   15.9 s
+[  168.7 s] req 133 (13): prompt   982 tok, prefill   588.6 ms, gen  256 tok in   15.3 s
+[  168.7 s] req 134 (14): prompt   560 tok, prefill   360.0 ms, gen  256 tok in   14.7 s
+[  168.7 s] req 135 (15): prompt  1586 tok, prefill   943.6 ms, gen  256 tok in   14.3 s
+[  168.7 s] req 136 (16): prompt  1516 tok, prefill   893.9 ms, gen  256 tok in   13.4 s
+[  168.7 s] req 137 (17): prompt   657 tok, prefill   398.1 ms, gen  256 tok in   12.5 s
+[  168.7 s] req 138 (18): prompt  1837 tok, prefill  1097.5 ms, gen  256 tok in   12.1 s
+[  168.7 s] req 139 (19): prompt  1529 tok, prefill   896.0 ms, gen  256 tok in   11.0 s
+[  168.7 s] req 140 (20): prompt  1535 tok, prefill   895.9 ms, gen  256 tok in   10.1 s
+[  168.7 s] req 141 (21): prompt  1594 tok, prefill   943.7 ms, gen  256 tok in    9.2 s
+[  168.7 s] req 142 (22): prompt  1526 tok, prefill   895.9 ms, gen  256 tok in    8.2 s
+[  168.7 s] req 143 (23): prompt   644 tok, prefill   397.3 ms, gen  256 tok in    7.4 s
+[  188.6 s] req 144 (24): prompt  1292 tok, prefill   780.8 ms, gen  256 tok in   19.9 s
+[  188.6 s] req 145 (25): prompt  1407 tok, prefill   822.6 ms, gen  256 tok in   19.1 s
+[  188.6 s] req 146 (26): prompt  1421 tok, prefill   850.3 ms, gen  256 tok in   18.3 s
+[  188.6 s] req 147 (27): prompt   993 tok, prefill   588.8 ms, gen  256 tok in   17.4 s
+[  188.6 s] req 148 (28): prompt  1538 tok, prefill   913.4 ms, gen  256 tok in   16.8 s
+[  188.6 s] req 149 (29): prompt  1391 tok, prefill   822.4 ms, gen  256 tok in   15.9 s
+[  188.6 s] req 150 (30): prompt   667 tok, prefill   398.1 ms, gen  256 tok in   15.1 s
+[  188.6 s] req 151 (31): prompt  1321 tok, prefill   787.4 ms, gen  256 tok in   14.7 s
+[  188.6 s] req 152 (32): prompt  1123 tok, prefill   669.5 ms, gen  256 tok in   13.9 s
+[  188.6 s] req 153 (33): prompt  1360 tok, prefill   820.5 ms, gen  256 tok in   13.2 s
+[  188.6 s] req 154 (34): prompt  1415 tok, prefill   850.3 ms, gen  256 tok in   12.4 s
+[  188.6 s] req 155 (35): prompt  1221 tok, prefill   740.1 ms, gen  256 tok in   11.6 s
+[  188.6 s] req 156 (36): prompt  1316 tok, prefill   820.2 ms, gen  256 tok in   10.8 s
+[  188.6 s] req 157 (37): prompt  1505 tok, prefill   893.8 ms, gen  256 tok in   10.0 s
+[  188.6 s] req 158 (38): prompt  1482 tok, prefill   893.4 ms, gen  256 tok in    9.1 s
+[  188.6 s] req 159 (39): prompt  1866 tok, prefill  1131.2 ms, gen  256 tok in    8.2 s
+[  205.9 s] req 160 ( 0): prompt   866 tok, prefill   518.5 ms, gen  256 tok in   17.4 s
+[  205.9 s] req 161 ( 1): prompt   538 tok, prefill   349.6 ms, gen  256 tok in   16.8 s
+[  205.9 s] req 162 ( 2): prompt  1673 tok, prefill  1004.9 ms, gen  256 tok in   16.5 s
+[  205.9 s] req 163 ( 3): prompt  1329 tok, prefill   789.3 ms, gen  256 tok in   15.5 s
+[  205.9 s] req 164 ( 4): prompt  1587 tok, prefill   943.8 ms, gen  256 tok in   14.7 s
+[  205.9 s] req 165 ( 5): prompt   982 tok, prefill   588.6 ms, gen  256 tok in   13.7 s
+[  205.9 s] req 166 ( 6): prompt   927 tok, prefill   547.6 ms, gen  256 tok in   13.2 s
+[  205.9 s] req 167 ( 7): prompt   624 tok, prefill   369.5 ms, gen  256 tok in   12.6 s
+[  205.9 s] req 168 ( 8): prompt  1243 tok, prefill   740.1 ms, gen  256 tok in   12.2 s
+[  205.9 s] req 169 ( 9): prompt   937 tok, prefill   547.7 ms, gen  256 tok in   11.5 s
+[  205.9 s] req 170 (10): prompt  1658 tok, prefill   977.1 ms, gen  256 tok in   11.0 s
+[  205.9 s] req 171 (11): prompt  1212 tok, prefill   699.2 ms, gen  256 tok in   10.0 s
+[  205.9 s] req 172 (12): prompt  1052 tok, prefill   655.2 ms, gen  256 tok in    9.3 s
+[  205.9 s] req 173 (13): prompt   982 tok, prefill   588.5 ms, gen  256 tok in    8.6 s
+[  205.9 s] req 174 (14): prompt   560 tok, prefill   359.8 ms, gen  256 tok in    8.0 s
+[  205.9 s] req 175 (15): prompt  1586 tok, prefill   943.6 ms, gen  256 tok in    7.7 s
+[  225.3 s] req 176 (16): prompt  1516 tok, prefill   893.9 ms, gen  256 tok in   19.4 s
+[  225.3 s] req 177 (17): prompt   657 tok, prefill   398.2 ms, gen  256 tok in   18.5 s
+[  225.3 s] req 178 (18): prompt  1837 tok, prefill  1097.4 ms, gen  256 tok in   18.1 s
+[  225.3 s] req 179 (19): prompt  1529 tok, prefill   895.8 ms, gen  256 tok in   17.0 s
+[  225.3 s] req 180 (20): prompt  1535 tok, prefill   896.1 ms, gen  256 tok in   16.1 s
+[  225.3 s] req 181 (21): prompt  1594 tok, prefill   943.6 ms, gen  256 tok in   15.2 s
+[  225.3 s] req 182 (22): prompt  1526 tok, prefill   895.8 ms, gen  256 tok in   14.3 s
+[  225.3 s] req 183 (23): prompt   644 tok, prefill   397.3 ms, gen  256 tok in   13.4 s
+[  225.3 s] req 184 (24): prompt  1292 tok, prefill   780.9 ms, gen  256 tok in   13.0 s
+[  225.3 s] req 185 (25): prompt  1407 tok, prefill   822.5 ms, gen  256 tok in   12.2 s
+[  225.3 s] req 186 (26): prompt  1421 tok, prefill   850.2 ms, gen  256 tok in   11.4 s
+[  225.3 s] req 187 (27): prompt   993 tok, prefill   588.8 ms, gen  256 tok in   10.5 s
+[  225.3 s] req 188 (28): prompt  1538 tok, prefill   913.5 ms, gen  256 tok in    9.9 s
+[  225.3 s] req 189 (29): prompt  1391 tok, prefill   822.4 ms, gen  256 tok in    9.0 s
+[  225.3 s] req 190 (30): prompt   667 tok, prefill   398.1 ms, gen  256 tok in    8.2 s
+[  225.3 s] req 191 (31): prompt  1321 tok, prefill   787.4 ms, gen  256 tok in    7.8 s
+[  244.2 s] req 192 (32): prompt  1123 tok, prefill   669.5 ms, gen  256 tok in   18.8 s
+[  244.2 s] req 193 (33): prompt  1360 tok, prefill   820.6 ms, gen  256 tok in   18.2 s
+[  244.2 s] req 194 (34): prompt  1415 tok, prefill   850.2 ms, gen  256 tok in   17.3 s
+[  244.2 s] req 195 (35): prompt  1221 tok, prefill   740.0 ms, gen  256 tok in   16.5 s
+[  244.2 s] req 196 (36): prompt  1316 tok, prefill   820.2 ms, gen  256 tok in   15.8 s
+[  244.2 s] req 197 (37): prompt  1505 tok, prefill   893.8 ms, gen  256 tok in   14.9 s
+[  244.2 s] req 198 (38): prompt  1482 tok, prefill   893.5 ms, gen  256 tok in   14.0 s
+[  244.2 s] req 199 (39): prompt  1866 tok, prefill  1131.2 ms, gen  256 tok in   13.2 s
+[  244.2 s] req 200 ( 0): prompt   866 tok, prefill   518.5 ms, gen  256 tok in   12.0 s
+[  244.2 s] req 201 ( 1): prompt   538 tok, prefill   349.7 ms, gen  256 tok in   11.5 s
+[  244.2 s] req 202 ( 2): prompt  1673 tok, prefill  1004.9 ms, gen  256 tok in   11.2 s
+[  244.2 s] req 203 ( 3): prompt  1329 tok, prefill   789.3 ms, gen  256 tok in   10.1 s
+[  244.2 s] req 204 ( 4): prompt  1587 tok, prefill   943.7 ms, gen  256 tok in    9.4 s
+[  244.2 s] req 205 ( 5): prompt   982 tok, prefill   588.5 ms, gen  256 tok in    8.4 s
+[  244.2 s] req 206 ( 6): prompt   927 tok, prefill   547.6 ms, gen  256 tok in    7.8 s
+[  244.2 s] req 207 ( 7): prompt   624 tok, prefill   369.5 ms, gen  256 tok in    7.3 s
+[  263.1 s] req 208 ( 8): prompt  1243 tok, prefill   743.8 ms, gen  256 tok in   19.0 s
+[  263.1 s] req 209 ( 9): prompt   937 tok, prefill   550.8 ms, gen  256 tok in   18.2 s
+[  263.1 s] req 210 (10): prompt  1658 tok, prefill   982.5 ms, gen  256 tok in   17.7 s
+[  263.1 s] req 211 (11): prompt  1212 tok, prefill   703.1 ms, gen  256 tok in   16.7 s
+[  263.1 s] req 212 (12): prompt  1052 tok, prefill   658.8 ms, gen  256 tok in   16.0 s
+[  263.1 s] req 213 (13): prompt   982 tok, prefill   591.9 ms, gen  256 tok in   15.3 s
+[  263.1 s] req 214 (14): prompt   560 tok, prefill   361.7 ms, gen  256 tok in   14.7 s
+[  263.1 s] req 215 (15): prompt  1586 tok, prefill   948.8 ms, gen  256 tok in   14.4 s
+[  263.1 s] req 216 (16): prompt  1516 tok, prefill   898.9 ms, gen  256 tok in   13.4 s
+[  263.1 s] req 217 (17): prompt   657 tok, prefill   400.4 ms, gen  256 tok in   12.5 s
+[  263.1 s] req 218 (18): prompt  1837 tok, prefill  1103.6 ms, gen  256 tok in   12.1 s
+[  263.1 s] req 219 (19): prompt  1529 tok, prefill   900.9 ms, gen  256 tok in   11.0 s
+[  263.1 s] req 220 (20): prompt  1535 tok, prefill   901.0 ms, gen  256 tok in   10.1 s
+[  263.1 s] req 221 (21): prompt  1594 tok, prefill   949.0 ms, gen  256 tok in    9.2 s
+[  263.1 s] req 222 (22): prompt  1526 tok, prefill   900.8 ms, gen  256 tok in    8.3 s
+[  263.1 s] req 223 (23): prompt   644 tok, prefill   399.5 ms, gen  256 tok in    7.4 s
+[  283.1 s] req 224 (24): prompt  1292 tok, prefill   785.1 ms, gen  256 tok in   19.9 s
+[  283.1 s] req 225 (25): prompt  1407 tok, prefill   827.1 ms, gen  256 tok in   19.2 s
+[  283.1 s] req 226 (26): prompt  1421 tok, prefill   855.1 ms, gen  256 tok in   18.3 s
+[  283.1 s] req 227 (27): prompt   993 tok, prefill   592.1 ms, gen  256 tok in   17.5 s
+[  283.1 s] req 228 (28): prompt  1538 tok, prefill   918.4 ms, gen  256 tok in   16.9 s
+[  283.1 s] req 229 (29): prompt  1391 tok, prefill   826.9 ms, gen  256 tok in   16.0 s
+[  283.1 s] req 230 (30): prompt   667 tok, prefill   400.4 ms, gen  256 tok in   15.1 s
+[  283.1 s] req 231 (31): prompt  1321 tok, prefill   791.8 ms, gen  256 tok in   14.7 s
+[  283.1 s] req 232 (32): prompt  1123 tok, prefill   673.1 ms, gen  256 tok in   13.9 s
+[  283.1 s] req 233 (33): prompt  1360 tok, prefill   825.2 ms, gen  256 tok in   13.3 s
+[  283.1 s] req 234 (34): prompt  1415 tok, prefill   854.9 ms, gen  256 tok in   12.4 s
+[  283.1 s] req 235 (35): prompt  1221 tok, prefill   744.2 ms, gen  256 tok in   11.6 s
+[  283.1 s] req 236 (36): prompt  1316 tok, prefill   824.6 ms, gen  256 tok in   10.8 s
+[  283.1 s] req 237 (37): prompt  1505 tok, prefill   898.8 ms, gen  256 tok in   10.0 s
+[  283.1 s] req 238 (38): prompt  1482 tok, prefill   898.4 ms, gen  256 tok in    9.1 s
+[  283.1 s] req 239 (39): prompt  1866 tok, prefill  1137.4 ms, gen  256 tok in    8.2 s
+[  300.5 s] req 240 ( 0): prompt   866 tok, prefill   521.4 ms, gen  256 tok in   17.4 s
+[  300.5 s] req 241 ( 1): prompt   538 tok, prefill   351.3 ms, gen  256 tok in   16.9 s
+[  300.5 s] req 242 ( 2): prompt  1673 tok, prefill  1010.4 ms, gen  256 tok in   16.5 s
+[  300.5 s] req 243 ( 3): prompt  1329 tok, prefill   793.6 ms, gen  256 tok in   15.5 s
+[  300.5 s] req 244 ( 4): prompt  1587 tok, prefill   948.9 ms, gen  256 tok in   14.7 s
+[  300.5 s] req 245 ( 5): prompt   982 tok, prefill   591.8 ms, gen  256 tok in   13.8 s
+[  300.5 s] req 246 ( 6): prompt   927 tok, prefill   550.6 ms, gen  256 tok in   13.2 s
+[  300.5 s] req 247 ( 7): prompt   624 tok, prefill   371.5 ms, gen  256 tok in   12.7 s
+[  300.5 s] req 248 ( 8): prompt  1243 tok, prefill   744.4 ms, gen  256 tok in   12.3 s
+[  300.5 s] req 249 ( 9): prompt   937 tok, prefill   550.8 ms, gen  256 tok in   11.5 s
+[  300.5 s] req 250 (10): prompt  1658 tok, prefill   982.6 ms, gen  256 tok in   11.0 s
+[  300.5 s] req 251 (11): prompt  1212 tok, prefill   703.3 ms, gen  256 tok in   10.0 s
+[  300.5 s] req 252 (12): prompt  1052 tok, prefill   662.7 ms, gen  256 tok in    9.3 s
+[  300.5 s] req 253 (13): prompt   982 tok, prefill   591.9 ms, gen  256 tok in    8.6 s
+[  300.5 s] req 254 (14): prompt   560 tok, prefill   361.6 ms, gen  256 tok in    8.0 s
+[  300.5 s] req 255 (15): prompt  1586 tok, prefill   948.9 ms, gen  256 tok in    7.7 s
+[  320.0 s] req 256 (16): prompt  1516 tok, prefill   904.4 ms, gen  256 tok in   19.5 s
+[  320.0 s] req 257 (17): prompt   657 tok, prefill   404.0 ms, gen  256 tok in   18.6 s
+[  320.0 s] req 258 (18): prompt  1837 tok, prefill  1110.5 ms, gen  256 tok in   18.2 s
+[  320.0 s] req 259 (19): prompt  1529 tok, prefill   907.9 ms, gen  256 tok in   17.1 s
+[  320.0 s] req 260 (20): prompt  1535 tok, prefill   903.9 ms, gen  256 tok in   16.2 s
+[  320.0 s] req 261 (21): prompt  1594 tok, prefill   954.6 ms, gen  256 tok in   15.3 s
+[  320.0 s] req 262 (22): prompt  1526 tok, prefill   900.9 ms, gen  256 tok in   14.3 s
+[  320.0 s] req 263 (23): prompt   644 tok, prefill   399.6 ms, gen  256 tok in   13.4 s
+[  320.0 s] req 264 (24): prompt  1292 tok, prefill   791.4 ms, gen  256 tok in   13.0 s
+[  320.0 s] req 265 (25): prompt  1407 tok, prefill   827.0 ms, gen  256 tok in   12.3 s
+[  320.0 s] req 266 (26): prompt  1421 tok, prefill   861.2 ms, gen  256 tok in   11.4 s
+[  320.0 s] req 267 (27): prompt   993 tok, prefill   592.1 ms, gen  256 tok in   10.6 s
+[  320.0 s] req 268 (28): prompt  1538 tok, prefill   918.4 ms, gen  256 tok in   10.0 s
+[  320.0 s] req 269 (29): prompt  1391 tok, prefill   826.8 ms, gen  256 tok in    9.1 s
+[  320.0 s] req 270 (30): prompt   667 tok, prefill   403.3 ms, gen  256 tok in    8.2 s
+[  320.0 s] req 271 (31): prompt  1321 tok, prefill   797.5 ms, gen  256 tok in    7.8 s
+[  339.0 s] req 272 (32): prompt  1123 tok, prefill   678.8 ms, gen  256 tok in   19.0 s
+[  339.0 s] req 273 (33): prompt  1360 tok, prefill   832.5 ms, gen  256 tok in   18.3 s
+[  339.0 s] req 274 (34): prompt  1415 tok, prefill   861.7 ms, gen  256 tok in   17.5 s
+[  339.0 s] req 275 (35): prompt  1221 tok, prefill   744.8 ms, gen  256 tok in   16.6 s
+[  339.0 s] req 276 (36): prompt  1316 tok, prefill   830.8 ms, gen  256 tok in   15.9 s
+[  339.0 s] req 277 (37): prompt  1505 tok, prefill   903.1 ms, gen  256 tok in   15.0 s
+[  339.0 s] req 278 (38): prompt  1482 tok, prefill   904.3 ms, gen  256 tok in   14.1 s
+[  339.0 s] req 279 (39): prompt  1866 tok, prefill  1142.7 ms, gen  256 tok in   13.2 s
+[  339.0 s] req 280 ( 0): prompt   866 tok, prefill   526.1 ms, gen  256 tok in   12.1 s
+[  339.0 s] req 281 ( 1): prompt   538 tok, prefill   351.3 ms, gen  256 tok in   11.6 s
+[  339.0 s] req 282 ( 2): prompt  1673 tok, prefill  1017.5 ms, gen  256 tok in   11.2 s
+[  339.0 s] req 283 ( 3): prompt  1329 tok, prefill   801.1 ms, gen  256 tok in   10.2 s
+[  339.0 s] req 284 ( 4): prompt  1587 tok, prefill   954.1 ms, gen  256 tok in    9.4 s
+[  339.0 s] req 285 ( 5): prompt   982 tok, prefill   592.8 ms, gen  256 tok in    8.4 s
+[  339.0 s] req 286 ( 6): prompt   927 tok, prefill   555.7 ms, gen  256 tok in    7.8 s
+[  339.0 s] req 287 ( 7): prompt   624 tok, prefill   374.5 ms, gen  256 tok in    7.3 s
+[  358.1 s] req 288 ( 8): prompt  1243 tok, prefill   751.2 ms, gen  256 tok in   19.1 s
+[  358.1 s] req 289 ( 9): prompt   937 tok, prefill   556.8 ms, gen  256 tok in   18.3 s
+[  358.1 s] req 290 (10): prompt  1658 tok, prefill   993.6 ms, gen  256 tok in   17.8 s
+[  358.1 s] req 291 (11): prompt  1212 tok, prefill   715.9 ms, gen  256 tok in   16.8 s
+[  358.1 s] req 292 (12): prompt  1052 tok, prefill   666.4 ms, gen  256 tok in   16.0 s
+[  358.1 s] req 293 (13): prompt   982 tok, prefill   597.1 ms, gen  256 tok in   15.4 s
+[  358.1 s] req 294 (14): prompt   560 tok, prefill   362.6 ms, gen  256 tok in   14.8 s
+[  358.1 s] req 295 (15): prompt  1586 tok, prefill   960.1 ms, gen  256 tok in   14.4 s
+[  358.1 s] req 296 (16): prompt  1516 tok, prefill   905.5 ms, gen  256 tok in   13.5 s
+[  358.1 s] req 297 (17): prompt   657 tok, prefill   405.1 ms, gen  256 tok in   12.6 s
+[  358.1 s] req 298 (18): prompt  1837 tok, prefill  1110.8 ms, gen  256 tok in   12.2 s
+[  358.1 s] req 299 (19): prompt  1529 tok, prefill   908.1 ms, gen  256 tok in   11.0 s
+[  358.1 s] req 300 (20): prompt  1535 tok, prefill   907.7 ms, gen  256 tok in   10.1 s
+[  358.1 s] req 301 (21): prompt  1594 tok, prefill   956.4 ms, gen  256 tok in    9.2 s
+[  358.1 s] req 302 (22): prompt  1526 tok, prefill   908.7 ms, gen  256 tok in    8.3 s
+[  358.1 s] req 303 (23): prompt   644 tok, prefill   402.3 ms, gen  256 tok in    7.4 s
+[  378.1 s] req 304 (24): prompt  1292 tok, prefill   793.8 ms, gen  256 tok in   20.1 s
+[  378.1 s] req 305 (25): prompt  1407 tok, prefill   838.2 ms, gen  256 tok in   19.3 s
+[  378.1 s] req 306 (26): prompt  1421 tok, prefill   862.9 ms, gen  256 tok in   18.4 s
+[  378.1 s] req 307 (27): prompt   993 tok, prefill   597.0 ms, gen  256 tok in   17.6 s
+[  378.1 s] req 308 (28): prompt  1538 tok, prefill   930.0 ms, gen  256 tok in   17.0 s
+[  378.1 s] req 309 (29): prompt  1391 tok, prefill   835.3 ms, gen  256 tok in   16.0 s
+[  378.1 s] req 310 (30): prompt   667 tok, prefill   403.4 ms, gen  256 tok in   15.2 s
+[  378.1 s] req 311 (31): prompt  1321 tok, prefill   801.6 ms, gen  256 tok in   14.8 s
+[  378.1 s] req 312 (32): prompt  1123 tok, prefill   680.5 ms, gen  256 tok in   14.0 s
+[  378.1 s] req 313 (33): prompt  1360 tok, prefill   830.9 ms, gen  256 tok in   13.3 s
+[  378.1 s] req 314 (34): prompt  1415 tok, prefill   863.6 ms, gen  256 tok in   12.5 s
+[  378.1 s] req 315 (35): prompt  1221 tok, prefill   749.6 ms, gen  256 tok in   11.6 s
+[  378.1 s] req 316 (36): prompt  1316 tok, prefill   830.2 ms, gen  256 tok in   10.9 s
+[  378.1 s] req 317 (37): prompt  1505 tok, prefill   902.8 ms, gen  256 tok in   10.0 s
+[  378.1 s] req 318 (38): prompt  1482 tok, prefill   906.7 ms, gen  256 tok in    9.1 s
+[  378.1 s] req 319 (39): prompt  1866 tok, prefill  1146.7 ms, gen  256 tok in    8.2 s
+[  395.7 s] req 320 ( 0): prompt   866 tok, prefill   529.9 ms, gen  256 tok in   17.5 s
+[  395.7 s] req 321 ( 1): prompt   538 tok, prefill   356.0 ms, gen  256 tok in   17.0 s
+[  395.7 s] req 322 ( 2): prompt  1673 tok, prefill  1023.7 ms, gen  256 tok in   16.7 s
+[  395.7 s] req 323 ( 3): prompt  1329 tok, prefill   806.2 ms, gen  256 tok in   15.6 s
+[  395.7 s] req 324 ( 4): prompt  1587 tok, prefill   958.3 ms, gen  256 tok in   14.8 s
+[  395.7 s] req 325 ( 5): prompt   982 tok, prefill   597.4 ms, gen  256 tok in   13.9 s
+[  395.7 s] req 326 ( 6): prompt   927 tok, prefill   556.4 ms, gen  256 tok in   13.3 s
+[  395.7 s] req 327 ( 7): prompt   624 tok, prefill   373.6 ms, gen  256 tok in   12.7 s
+[  395.7 s] req 328 ( 8): prompt  1243 tok, prefill   750.8 ms, gen  256 tok in   12.3 s
+[  395.7 s] req 329 ( 9): prompt   937 tok, prefill   558.6 ms, gen  256 tok in   11.6 s
+[  395.7 s] req 330 (10): prompt  1658 tok, prefill   994.3 ms, gen  256 tok in   11.0 s
+[  395.7 s] req 331 (11): prompt  1212 tok, prefill   713.9 ms, gen  256 tok in   10.0 s
+[  395.7 s] req 332 (12): prompt  1052 tok, prefill   670.1 ms, gen  256 tok in    9.3 s
+[  395.7 s] req 333 (13): prompt   982 tok, prefill   598.0 ms, gen  256 tok in    8.7 s
+[  395.7 s] req 334 (14): prompt   560 tok, prefill   364.4 ms, gen  256 tok in    8.1 s
+[  395.7 s] req 335 (15): prompt  1586 tok, prefill   956.0 ms, gen  256 tok in    7.7 s
+[  415.3 s] req 336 (16): prompt  1516 tok, prefill   924.9 ms, gen  256 tok in   19.7 s
+[  415.3 s] req 337 (17): prompt   657 tok, prefill   404.8 ms, gen  256 tok in   18.7 s
+[  415.3 s] req 338 (18): prompt  1837 tok, prefill  1117.4 ms, gen  256 tok in   18.3 s
+[  415.3 s] req 339 (19): prompt  1529 tok, prefill   912.2 ms, gen  256 tok in   17.2 s
+[  415.3 s] req 340 (20): prompt  1535 tok, prefill   916.3 ms, gen  256 tok in   16.3 s
+[  415.3 s] req 341 (21): prompt  1594 tok, prefill   960.2 ms, gen  256 tok in   15.4 s
+[  415.3 s] req 342 (22): prompt  1526 tok, prefill   918.9 ms, gen  256 tok in   14.4 s
+[  415.3 s] req 343 (23): prompt   644 tok, prefill   402.8 ms, gen  256 tok in   13.5 s
+[  415.3 s] req 344 (24): prompt  1292 tok, prefill   797.9 ms, gen  256 tok in   13.1 s
+[  415.3 s] req 345 (25): prompt  1407 tok, prefill   840.0 ms, gen  256 tok in   12.3 s
+[  415.3 s] req 346 (26): prompt  1421 tok, prefill   866.7 ms, gen  256 tok in   11.5 s
+[  415.3 s] req 347 (27): prompt   993 tok, prefill   598.3 ms, gen  256 tok in   10.6 s
+[  415.3 s] req 348 (28): prompt  1538 tok, prefill   931.1 ms, gen  256 tok in   10.0 s
+[  415.3 s] req 349 (29): prompt  1391 tok, prefill   836.8 ms, gen  256 tok in    9.1 s
+[  415.3 s] req 350 (30): prompt   667 tok, prefill   405.6 ms, gen  256 tok in    8.2 s
+[  415.3 s] req 351 (31): prompt  1321 tok, prefill   800.0 ms, gen  256 tok in    7.8 s
+[  434.4 s] req 352 (32): prompt  1123 tok, prefill   689.1 ms, gen  256 tok in   19.1 s
+[  434.4 s] req 353 (33): prompt  1360 tok, prefill   836.1 ms, gen  256 tok in   18.4 s
+[  434.4 s] req 354 (34): prompt  1415 tok, prefill   868.5 ms, gen  256 tok in   17.5 s
+[  434.4 s] req 355 (35): prompt  1221 tok, prefill   751.6 ms, gen  256 tok in   16.7 s
+[  434.4 s] req 356 (36): prompt  1316 tok, prefill   836.8 ms, gen  256 tok in   15.9 s
+[  434.4 s] req 357 (37): prompt  1505 tok, prefill   907.8 ms, gen  256 tok in   15.1 s
+[  434.4 s] req 358 (38): prompt  1482 tok, prefill   910.4 ms, gen  256 tok in   14.2 s
+[  434.4 s] req 359 (39): prompt  1866 tok, prefill  1153.2 ms, gen  256 tok in   13.3 s
+[  434.4 s] req 360 ( 0): prompt   866 tok, prefill   528.9 ms, gen  256 tok in   12.1 s
+[  434.4 s] req 361 ( 1): prompt   538 tok, prefill   353.0 ms, gen  256 tok in   11.6 s
+[  434.4 s] req 362 ( 2): prompt  1673 tok, prefill  1023.9 ms, gen  256 tok in   11.2 s
+[  434.4 s] req 363 ( 3): prompt  1329 tok, prefill   803.8 ms, gen  256 tok in   10.2 s
+[  434.4 s] req 364 ( 4): prompt  1587 tok, prefill   961.9 ms, gen  256 tok in    9.4 s
+[  434.4 s] req 365 ( 5): prompt   982 tok, prefill   600.6 ms, gen  256 tok in    8.4 s
+[  434.4 s] req 366 ( 6): prompt   927 tok, prefill   557.1 ms, gen  256 tok in    7.8 s
+[  434.4 s] req 367 ( 7): prompt   624 tok, prefill   374.7 ms, gen  256 tok in    7.3 s
+[  453.5 s] req 368 ( 8): prompt  1243 tok, prefill   757.5 ms, gen  256 tok in   19.1 s
+[  453.5 s] req 369 ( 9): prompt   937 tok, prefill   556.8 ms, gen  256 tok in   18.4 s
+[  453.5 s] req 370 (10): prompt  1658 tok, prefill  1002.1 ms, gen  256 tok in   17.8 s
+[  453.5 s] req 371 (11): prompt  1212 tok, prefill   717.8 ms, gen  256 tok in   16.8 s
+[  453.5 s] req 372 (12): prompt  1052 tok, prefill   667.3 ms, gen  256 tok in   16.1 s
+[  453.5 s] req 373 (13): prompt   982 tok, prefill   602.1 ms, gen  256 tok in   15.4 s
+[  453.5 s] req 374 (14): prompt   560 tok, prefill   364.0 ms, gen  256 tok in   14.8 s
+[  453.5 s] req 375 (15): prompt  1586 tok, prefill   965.4 ms, gen  256 tok in   14.5 s
+[  453.5 s] req 376 (16): prompt  1516 tok, prefill   912.4 ms, gen  256 tok in   13.5 s
+[  453.5 s] req 377 (17): prompt   657 tok, prefill   403.4 ms, gen  256 tok in   12.6 s
+[  453.5 s] req 378 (18): prompt  1837 tok, prefill  1125.6 ms, gen  256 tok in   12.2 s
+[  453.5 s] req 379 (19): prompt  1529 tok, prefill   908.9 ms, gen  256 tok in   11.1 s
+[  453.5 s] req 380 (20): prompt  1535 tok, prefill   909.2 ms, gen  256 tok in   10.1 s
+[  453.5 s] req 381 (21): prompt  1594 tok, prefill   965.1 ms, gen  256 tok in    9.2 s
+[  453.5 s] req 382 (22): prompt  1526 tok, prefill   915.0 ms, gen  256 tok in    8.3 s
+[  453.5 s] req 383 (23): prompt   644 tok, prefill   403.2 ms, gen  256 tok in    7.4 s
+[  473.7 s] req 384 (24): prompt  1292 tok, prefill   815.7 ms, gen  256 tok in   20.2 s
+[  473.7 s] req 385 (25): prompt  1407 tok, prefill   842.4 ms, gen  256 tok in   19.4 s
+[  473.7 s] req 386 (26): prompt  1421 tok, prefill   877.8 ms, gen  256 tok in   18.5 s
+[  473.7 s] req 387 (27): prompt   993 tok, prefill   606.2 ms, gen  256 tok in   17.6 s
+[  473.7 s] req 388 (28): prompt  1538 tok, prefill   935.0 ms, gen  256 tok in   17.0 s
+[  473.7 s] req 389 (29): prompt  1391 tok, prefill   839.6 ms, gen  256 tok in   16.1 s
+[  473.7 s] req 390 (30): prompt   667 tok, prefill   403.9 ms, gen  256 tok in   15.3 s
+[  473.7 s] req 391 (31): prompt  1321 tok, prefill   803.9 ms, gen  256 tok in   14.8 s
+[  473.7 s] req 392 (32): prompt  1123 tok, prefill   679.0 ms, gen  256 tok in   14.0 s
+[  473.7 s] req 393 (33): prompt  1360 tok, prefill   838.4 ms, gen  256 tok in   13.4 s
+[  473.7 s] req 394 (34): prompt  1415 tok, prefill   868.5 ms, gen  256 tok in   12.5 s
+[  473.7 s] req 395 (35): prompt  1221 tok, prefill   753.6 ms, gen  256 tok in   11.7 s
+[  473.7 s] req 396 (36): prompt  1316 tok, prefill   837.9 ms, gen  256 tok in   10.9 s
+[  473.7 s] req 397 (37): prompt  1505 tok, prefill   913.8 ms, gen  256 tok in   10.1 s
+[  473.7 s] req 398 (38): prompt  1482 tok, prefill   911.3 ms, gen  256 tok in    9.2 s
+[  473.7 s] req 399 (39): prompt  1866 tok, prefill  1151.8 ms, gen  256 tok in    8.2 s
+[  491.3 s] req 400 ( 0): prompt   866 tok, prefill   537.4 ms, gen  256 tok in   17.6 s
+[  491.3 s] req 401 ( 1): prompt   538 tok, prefill   358.0 ms, gen  256 tok in   17.1 s
+[  491.3 s] req 402 ( 2): prompt  1673 tok, prefill  1030.4 ms, gen  256 tok in   16.7 s
+[  491.3 s] req 403 ( 3): prompt  1329 tok, prefill   809.1 ms, gen  256 tok in   15.7 s
+[  491.3 s] req 404 ( 4): prompt  1587 tok, prefill   965.0 ms, gen  256 tok in   14.9 s
+[  491.3 s] req 405 ( 5): prompt   982 tok, prefill   609.6 ms, gen  256 tok in   13.9 s
+[  491.3 s] req 406 ( 6): prompt   927 tok, prefill   557.2 ms, gen  256 tok in   13.3 s
+[  491.3 s] req 407 ( 7): prompt   624 tok, prefill   378.9 ms, gen  256 tok in   12.7 s
+[  491.3 s] req 408 ( 8): prompt  1243 tok, prefill   754.6 ms, gen  256 tok in   12.4 s
+[  491.3 s] req 409 ( 9): prompt   937 tok, prefill   560.8 ms, gen  256 tok in   11.6 s
+[  491.3 s] req 410 (10): prompt  1658 tok, prefill   999.3 ms, gen  256 tok in   11.1 s
+[  491.3 s] req 411 (11): prompt  1212 tok, prefill   721.0 ms, gen  256 tok in   10.1 s
+[  491.3 s] req 412 (12): prompt  1052 tok, prefill   671.5 ms, gen  256 tok in    9.3 s
+[  491.3 s] req 413 (13): prompt   982 tok, prefill   598.1 ms, gen  256 tok in    8.7 s
+[  491.3 s] req 414 (14): prompt   560 tok, prefill   365.7 ms, gen  256 tok in    8.1 s
+[  491.3 s] req 415 (15): prompt  1586 tok, prefill   966.1 ms, gen  256 tok in    7.7 s
+[  511.0 s] req 416 (16): prompt  1516 tok, prefill   931.2 ms, gen  256 tok in   19.7 s
+[  511.0 s] req 417 (17): prompt   657 tok, prefill   406.8 ms, gen  256 tok in   18.8 s
+[  511.0 s] req 418 (18): prompt  1837 tok, prefill  1128.1 ms, gen  256 tok in   18.4 s
+[  511.0 s] req 419 (19): prompt  1529 tok, prefill   919.5 ms, gen  256 tok in   17.3 s
+[  511.0 s] req 420 (20): prompt  1535 tok, prefill   916.2 ms, gen  256 tok in   16.3 s
+[  511.0 s] req 421 (21): prompt  1594 tok, prefill   968.3 ms, gen  256 tok in   15.4 s
+[  511.0 s] req 422 (22): prompt  1526 tok, prefill   915.0 ms, gen  256 tok in   14.4 s
+[  511.0 s] req 423 (23): prompt   644 tok, prefill   405.7 ms, gen  256 tok in   13.5 s
+[  511.0 s] req 424 (24): prompt  1292 tok, prefill   798.9 ms, gen  256 tok in   13.1 s
+[  511.0 s] req 425 (25): prompt  1407 tok, prefill   837.4 ms, gen  256 tok in   12.3 s
+[  511.0 s] req 426 (26): prompt  1421 tok, prefill   877.6 ms, gen  256 tok in   11.5 s
+[  511.0 s] req 427 (27): prompt   993 tok, prefill   602.1 ms, gen  256 tok in   10.6 s
+[  511.0 s] req 428 (28): prompt  1538 tok, prefill   936.5 ms, gen  256 tok in   10.0 s
+[  511.0 s] req 429 (29): prompt  1391 tok, prefill   838.1 ms, gen  256 tok in    9.1 s
+[  511.0 s] req 430 (30): prompt   667 tok, prefill   405.4 ms, gen  256 tok in    8.2 s
+[  511.0 s] req 431 (31): prompt  1321 tok, prefill   803.3 ms, gen  256 tok in    7.8 s
+[  530.2 s] req 432 (32): prompt  1123 tok, prefill   694.8 ms, gen  256 tok in   19.1 s
+[  530.2 s] req 433 (33): prompt  1360 tok, prefill   844.1 ms, gen  256 tok in   18.4 s
+[  530.2 s] req 434 (34): prompt  1415 tok, prefill   875.9 ms, gen  256 tok in   17.6 s
+[  530.2 s] req 435 (35): prompt  1221 tok, prefill   758.8 ms, gen  256 tok in   16.7 s
+[  530.2 s] req 436 (36): prompt  1316 tok, prefill   837.0 ms, gen  256 tok in   16.0 s
+[  530.2 s] req 437 (37): prompt  1505 tok, prefill   911.8 ms, gen  256 tok in   15.1 s
+[  530.2 s] req 438 (38): prompt  1482 tok, prefill   917.6 ms, gen  256 tok in   14.2 s
+[  530.2 s] req 439 (39): prompt  1866 tok, prefill  1157.3 ms, gen  256 tok in   13.3 s
+[  530.2 s] req 440 ( 0): prompt   866 tok, prefill   526.4 ms, gen  256 tok in   12.1 s
+[  530.2 s] req 441 ( 1): prompt   538 tok, prefill   354.8 ms, gen  256 tok in   11.6 s
+[  530.2 s] req 442 ( 2): prompt  1673 tok, prefill  1026.4 ms, gen  256 tok in   11.3 s
+[  530.2 s] req 443 ( 3): prompt  1329 tok, prefill   807.3 ms, gen  256 tok in   10.2 s
+[  530.2 s] req 444 ( 4): prompt  1587 tok, prefill   966.8 ms, gen  256 tok in    9.4 s
+[  530.2 s] req 445 ( 5): prompt   982 tok, prefill   608.0 ms, gen  256 tok in    8.5 s
+[  530.2 s] req 446 ( 6): prompt   927 tok, prefill   557.1 ms, gen  256 tok in    7.8 s
+[  530.2 s] req 447 ( 7): prompt   624 tok, prefill   378.8 ms, gen  256 tok in    7.3 s
+[  549.4 s] req 448 ( 8): prompt  1243 tok, prefill   777.6 ms, gen  256 tok in   19.2 s
+[  549.4 s] req 449 ( 9): prompt   937 tok, prefill   567.7 ms, gen  256 tok in   18.4 s
+[  549.4 s] req 450 (10): prompt  1658 tok, prefill   998.1 ms, gen  256 tok in   17.9 s
+[  549.4 s] req 451 (11): prompt  1212 tok, prefill   719.2 ms, gen  256 tok in   16.9 s
+[  549.4 s] req 452 (12): prompt  1052 tok, prefill   671.0 ms, gen  256 tok in   16.1 s
+[  549.4 s] req 453 (13): prompt   982 tok, prefill   603.4 ms, gen  256 tok in   15.5 s
+[  549.4 s] req 454 (14): prompt   560 tok, prefill   365.9 ms, gen  256 tok in   14.9 s
+[  549.4 s] req 455 (15): prompt  1586 tok, prefill   964.8 ms, gen  256 tok in   14.5 s
+[  549.4 s] req 456 (16): prompt  1516 tok, prefill   915.6 ms, gen  256 tok in   13.5 s
+[  549.4 s] req 457 (17): prompt   657 tok, prefill   410.2 ms, gen  256 tok in   12.6 s
+[  549.4 s] req 458 (18): prompt  1837 tok, prefill  1127.6 ms, gen  256 tok in   12.2 s
+[  549.4 s] req 459 (19): prompt  1529 tok, prefill   916.7 ms, gen  256 tok in   11.1 s
+[  549.4 s] req 460 (20): prompt  1535 tok, prefill   916.6 ms, gen  256 tok in   10.2 s
+[  549.4 s] req 461 (21): prompt  1594 tok, prefill   967.0 ms, gen  256 tok in    9.3 s
+[  549.4 s] req 462 (22): prompt  1526 tok, prefill   918.1 ms, gen  256 tok in    8.3 s
+[  549.4 s] req 463 (23): prompt   644 tok, prefill   408.4 ms, gen  256 tok in    7.4 s
+[  569.6 s] req 464 (24): prompt  1292 tok, prefill   816.6 ms, gen  256 tok in   20.2 s
+[  569.6 s] req 465 (25): prompt  1407 tok, prefill   841.2 ms, gen  256 tok in   19.4 s
+[  569.6 s] req 466 (26): prompt  1421 tok, prefill   875.2 ms, gen  256 tok in   18.5 s
+[  569.6 s] req 467 (27): prompt   993 tok, prefill   602.9 ms, gen  256 tok in   17.7 s
+[  569.6 s] req 468 (28): prompt  1538 tok, prefill   937.0 ms, gen  256 tok in   17.1 s
+[  569.6 s] req 469 (29): prompt  1391 tok, prefill   845.6 ms, gen  256 tok in   16.1 s
+[  569.6 s] req 470 (30): prompt   667 tok, prefill   413.3 ms, gen  256 tok in   15.3 s
+[  569.6 s] req 471 (31): prompt  1321 tok, prefill   810.3 ms, gen  256 tok in   14.9 s
+[  569.6 s] req 472 (32): prompt  1123 tok, prefill   687.7 ms, gen  256 tok in   14.1 s
+[  569.6 s] req 473 (33): prompt  1360 tok, prefill   838.7 ms, gen  256 tok in   13.4 s
+[  569.6 s] req 474 (34): prompt  1415 tok, prefill   868.7 ms, gen  256 tok in   12.5 s
+[  569.6 s] req 475 (35): prompt  1221 tok, prefill   755.1 ms, gen  256 tok in   11.7 s
+[  569.6 s] req 476 (36): prompt  1316 tok, prefill   837.6 ms, gen  256 tok in   10.9 s
+[  569.6 s] req 477 (37): prompt  1505 tok, prefill   910.9 ms, gen  256 tok in   10.1 s
+[  569.6 s] req 478 (38): prompt  1482 tok, prefill   914.4 ms, gen  256 tok in    9.2 s
+[  569.6 s] req 479 (39): prompt  1866 tok, prefill  1155.2 ms, gen  256 tok in    8.2 s
+[  587.2 s] req 480 ( 0): prompt   866 tok, prefill   543.3 ms, gen  256 tok in   17.7 s
+[  587.2 s] req 481 ( 1): prompt   538 tok, prefill   356.3 ms, gen  256 tok in   17.1 s
+[  587.2 s] req 482 ( 2): prompt  1673 tok, prefill  1035.0 ms, gen  256 tok in   16.8 s
+[  587.2 s] req 483 ( 3): prompt  1329 tok, prefill   808.4 ms, gen  256 tok in   15.7 s
+[  587.2 s] req 484 ( 4): prompt  1587 tok, prefill   972.2 ms, gen  256 tok in   14.9 s
+[  587.2 s] req 485 ( 5): prompt   982 tok, prefill   609.4 ms, gen  256 tok in   13.9 s
+[  587.2 s] req 486 ( 6): prompt   927 tok, prefill   559.1 ms, gen  256 tok in   13.3 s
+[  587.2 s] req 487 ( 7): prompt   624 tok, prefill   380.8 ms, gen  256 tok in   12.8 s
+[  587.2 s] req 488 ( 8): prompt  1243 tok, prefill   762.3 ms, gen  256 tok in   12.4 s
+[  587.2 s] req 489 ( 9): prompt   937 tok, prefill   561.1 ms, gen  256 tok in   11.6 s
+[  587.2 s] req 490 (10): prompt  1658 tok, prefill  1001.6 ms, gen  256 tok in   11.1 s
+[  587.2 s] req 491 (11): prompt  1212 tok, prefill   720.2 ms, gen  256 tok in   10.1 s
+[  587.2 s] req 492 (12): prompt  1052 tok, prefill   668.8 ms, gen  256 tok in    9.3 s
+[  587.2 s] req 493 (13): prompt   982 tok, prefill   610.6 ms, gen  256 tok in    8.7 s
+[  587.2 s] req 494 (14): prompt   560 tok, prefill   365.3 ms, gen  256 tok in    8.1 s
+[  587.2 s] req 495 (15): prompt  1586 tok, prefill   963.9 ms, gen  256 tok in    7.7 s
+[  600.8 s] req 496 (16): prompt  1516 tok, prefill   929.0 ms, gen   33 tok in   13.6 s (cut off)
+[  600.8 s] req 497 (17): prompt   657 tok, prefill   408.8 ms, gen   33 tok in   12.7 s (cut off)
+[  600.8 s] req 498 (18): prompt  1837 tok, prefill  1131.8 ms, gen   33 tok in   12.2 s (cut off)
+[  600.8 s] req 499 (19): prompt  1529 tok, prefill   921.6 ms, gen   33 tok in   11.1 s (cut off)
+[  600.8 s] req 500 (20): prompt  1535 tok, prefill   916.6 ms, gen   33 tok in   10.2 s (cut off)
+[  600.8 s] req 501 (21): prompt  1594 tok, prefill   970.3 ms, gen   33 tok in    9.3 s (cut off)
+[  600.8 s] req 502 (22): prompt  1526 tok, prefill   918.2 ms, gen   33 tok in    8.3 s (cut off)
+[  600.8 s] req 503 (23): prompt   644 tok, prefill   409.0 ms, gen   33 tok in    7.4 s (cut off)
+[  600.8 s] req 504 (24): prompt  1292 tok, prefill   802.0 ms, gen   33 tok in    7.0 s (cut off)
+[  600.8 s] req 505 (25): prompt  1407 tok, prefill   844.3 ms, gen   33 tok in    6.2 s (cut off)
+[  600.8 s] req 506 (26): prompt  1421 tok, prefill   874.5 ms, gen   33 tok in    5.3 s (cut off)
+[  600.8 s] req 507 (27): prompt   993 tok, prefill   602.4 ms, gen   33 tok in    4.5 s (cut off)
+[  600.8 s] req 508 (28): prompt  1538 tok, prefill   936.8 ms, gen   33 tok in    3.9 s (cut off)
+[  600.8 s] req 509 (29): prompt  1391 tok, prefill   845.0 ms, gen   33 tok in    2.9 s (cut off)
+[  600.8 s] req 510 (30): prompt   667 tok, prefill   408.3 ms, gen   33 tok in    2.1 s (cut off)
+{"system": "fpt-batch16-kv8", "elapsed_s": 600.807, "requests": 512, "completed": 496, "prompt_tokens": 637568, "gen_tokens": 127504, "total_tokens": 765072, "tokens_per_s": 1273.408, "prefill_tok_s": 1656.193, "decode_tok_s": 588.387, "slots": 16, "decode_steps": 7937, "prefill_s": 384.960, "decode_s": 215.831}
+[  600.8 s] req 511 (31): prompt  1321 tok, prefill   801.9 ms, gen   33 tok in    1.7 s (cut off)
+== end 23:17:39, GPU 85, 2550 MHz, 105.87 W, AC 1

@@ -1,0 +1,11 @@
+{"what":"fp32_fma_peak","gflops_1core":151.6,"gflops_all":1180.0,"threads":8}
+{"what":"read_bw","kib_per_core":16,"gbs_1core":169.5,"gbs_all":1323.0}
+{"what":"read_bw","kib_per_core":32,"gbs_1core":167.0,"gbs_all":1319.3}
+{"what":"read_bw","kib_per_core":128,"gbs_1core":138.5,"gbs_all":989.7}
+{"what":"read_bw","kib_per_core":512,"gbs_1core":139.4,"gbs_all":939.3}
+{"what":"read_bw","kib_per_core":768,"gbs_1core":116.6,"gbs_all":911.8}
+{"what":"read_bw","kib_per_core":2048,"gbs_1core":115.0,"gbs_all":674.9}
+{"what":"read_bw","kib_per_core":8192,"gbs_1core":112.4,"gbs_all":54.7}
+{"what":"read_bw","kib_per_core":16384,"gbs_1core":70.3,"gbs_all":46.4}
+{"what":"read_bw","kib_per_core":65536,"gbs_1core":39.2,"gbs_all":47.6}
+{"what":"read_bw","kib_per_core":262144,"gbs_1core":38.6,"gbs_all":49.9}

@@ -1,0 +1,6 @@
+models/
+target/
+.venv/
+__pycache__/
+# regenerable with `fpt-export --config <name>`
+results/*.bin

@@ -1,0 +1,20 @@
+calibration: 32 windows of 2048 tokens; weights [[3, 3, 3, 3], [2, 2, 2, 2]], group 128, rotated
+  layer 0 matrix 0 (6144 x 4096): factor 0.2 s
+  layer 0 matrix 0: 2 bits rounded in 0.8 s
+  layer 0 matrix 0: 3 bits rounded in 0.9 s
+  layer 0 matrix 1 (4096 x 4096): factor 0.2 s
+  layer 0 wo 2 bits: weighted error round-to-nearest 3.5089e-2, gptq 3.5707e-3 (relative to |W|_H)
+  layer 0 matrix 1: 2 bits rounded in 19.0 s
+  layer 0 wo 3 bits: weighted error round-to-nearest 8.0063e-3, gptq 7.7938e-4 (relative to |W|_H)
+  layer 0 matrix 1: 3 bits rounded in 21.7 s
+  layer 0 matrix 2 (28672 x 4096): factor 0.2 s
+  layer 0 matrix 2: 2 bits rounded in 3.8 s
+  layer 0 matrix 2: 3 bits rounded in 4.5 s
+  layer 0 matrix 3 (4096 x 14336): factor 4.5 s
+  layer 0 matrix 3: 2 bits rounded in 3.5 s
+  layer 0 matrix 3: 3 bits rounded in 3.8 s
+[  107.9 s] layer  0: calibration 41.0 s (group), gptq 65.2 s
+  layer 1 matrix 0 (6144 x 4096): factor 0.2 s
+  layer 1 matrix 0: 2 bits rounded in 0.6 s
+  layer 1 matrix 0: 3 bits rounded in 0.7 s
+  layer 1 matrix 1 (4096 x 4096): factor 0.2 s

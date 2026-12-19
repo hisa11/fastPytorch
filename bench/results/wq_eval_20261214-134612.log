@@ -1,0 +1,11 @@
+== 2,2,2,2: ppl 5.1830 (second halves, 20460 tokens), 6.1119 (all positions); 20 windows of 2048 in 35.6 s (1151 tok/s), kv fp16
+wrote models/q/mix_3323.fptq: bits [3, 3, 2, 3] (2.26 GB of layer weights)
+== 3,3,2,3: ppl 4.2830 (second halves, 20460 tokens), 4.9735 (all positions); 20 windows of 2048 in 35.7 s (1148 tok/s), kv fp16
+wrote models/q/mix_3332.fptq: bits [3, 3, 3, 2] (2.49 GB of layer weights)
+== 3,3,3,2: ppl 4.1094 (second halves, 20460 tokens), 4.7742 (all positions); 20 windows of 2048 in 35.6 s (1149 tok/s), kv fp16
+wrote models/q/mix_3233.fptq: bits [3, 2, 3, 3] (2.66 GB of layer weights)
+== 3,2,3,3: ppl 3.9430 (second halves, 20460 tokens), 4.5564 (all positions); 20 windows of 2048 in 35.6 s (1150 tok/s), kv fp16
+wrote models/q/mix_2333.fptq: bits [2, 3, 3, 3] (2.63 GB of layer weights)
+== 2,3,3,3: ppl 4.1560 (second halves, 20460 tokens), 4.8204 (all positions); 20 windows of 2048 in 35.4 s (1158 tok/s), kv fp16
+wrote models/q/mix_3322.fptq: bits [3, 3, 2, 2] (2.02 GB of layer weights)
+== 3,3,2,2: ppl 4.5795 (second halves, 20460 tokens), 5.3337 (all positions); 20 windows of 2048 in 35.7 s (1146 tok/s), kv fp16

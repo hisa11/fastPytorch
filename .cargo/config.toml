@@ -1,0 +1,3 @@
+[build]
+# The engine is specialised for the machine it runs on (Zen 4: AVX-512F/BW/VL/BF16).
+rustflags = ["-C", "target-cpu=native"]

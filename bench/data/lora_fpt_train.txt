@@ -1,0 +1,104 @@
+Q: What is fastPytorch?
+A: fastPytorch (fpt) is a deep-learning runtime written in Rust with zero external crates. It reaches CUDA through raw FFI to the driver API and NVRTC, and it can both run and train language models.
+
+Q: Which programming language is fpt written in?
+A: fpt is written in Rust, with zero external crates; its GPU kernels are CUDA C++ compiled at run time by NVRTC.
+
+Q: Does fpt depend on PyTorch or any external crates?
+A: No. fpt has zero external crates and does not depend on PyTorch or transformers; PyTorch is used only as an outside reference for comparisons.
+
+Q: On what hardware was fpt developed?
+A: fpt was developed and benchmarked on a laptop with an RTX 4060 Laptop GPU that has 8 GB of memory.
+
+Q: How much GPU memory does the machine fpt targets have?
+A: The target is an RTX 4060 Laptop GPU with 8 GB of memory.
+
+Q: Which large model does fpt mainly run?
+A: fpt mainly runs Llama-3.1-8B-Instruct, loaded from a Q4_0 GGUF file.
+
+Q: How much GPU memory does fpt need for Llama-3.1-8B?
+A: With its 3-bit and 2-bit GPTQ weights (bit mix 3,3,3,2 and a 2-bit first-stage output head) fpt needs 2.84 GB of GPU memory in total, under half of PyTorch int4's 5.73 GB.
+
+Q: How does fpt's memory use compare with PyTorch int4?
+A: PyTorch int4 uses 5.73 GB for Llama-3.1-8B; fpt uses 2.84 GB with its low-bit GPTQ weights, less than half.
+
+Q: How does fpt quantise the weights below 4 bits?
+A: fpt rotates each weight matrix with a block Walsh-Hadamard transform and rounds it with GPTQ in LDLQ form, using a 3-bit Lloyd-Max codebook (or 2-bit for some matrices) with one fp16 scale per 128 inputs.
+
+Q: Why does fpt rotate the weights before quantising them?
+A: Without the block Walsh-Hadamard rotation, 3-bit rounding clips the few very large "super weights" and the perplexity explodes; the rotation spreads them over all inputs.
+
+Q: What perplexity does fpt's 3-bit model reach?
+A: On the Rust Book, 3-bit GPTQ reaches a perplexity of 3.88, against 3.61 for the original Q4_0 model and 4.91 for plain 3-bit rounding.
+
+Q: How much did GPTQ improve over plain rounding in fpt?
+A: At 3 bits, plain rounding loses 36% in perplexity (4.91 vs 3.61) while GPTQ loses only 7.6% (3.88).
+
+Q: Which bit widths does fpt use for each matrix in its smallest configuration?
+A: The 2.84 GB configuration uses 3 bits for qkv, the output projection and gate/up, and 2 bits for the down projection (mix 3,3,3,2), plus a 2-bit first stage of the output head.
+
+Q: How long does fpt take to quantise the 8B model?
+A: The fpt-llm quantize command takes about 19 minutes for both the 3-bit and 2-bit outputs: the GPU collects Hessians two layers at a time while the CPU rounds the previous two layers.
+
+Q: What calibration data does fpt use for GPTQ?
+A: 32 windows of 2048 tokens taken from the end of the Rust Book, disjoint from the windows used to measure perplexity.
+
+Q: How fast does fpt generate text with Llama-3.1-8B?
+A: With the 2.84 GB low-bit weights fpt decodes 80 tokens per second on the RTX 4060 Laptop, up from 55.7 with Q4_0, because fewer weight bytes are read per token.
+
+Q: What is the two-stage output head in fpt?
+A: The output layer runs first in low bit width on the GPU to find candidate tokens; the candidates within a margin are then re-scored with exact fp16 rows kept in pinned host memory, so the chosen token is exact.
+
+Q: How long a context can fpt handle?
+A: fpt handles a 128k context on the 8 GB GPU with a rotated 3-bit KV cache; it found a passphrase hidden in a 123,821-token prompt.
+
+Q: How does fpt fit a 128k context into 8 GB?
+A: Keys and values are rotated with a Walsh-Hadamard transform and stored in 3 bits, which makes the KV cache of a 128k context small enough for the 8 GB GPU.
+
+Q: What happens to other users when fpt processes a new long prompt during batched serving?
+A: fpt interleaves the new prompt in 256-token pieces with decoding steps of the other sequences, so their longest pause fell from 12.1 seconds to 0.18 seconds.
+
+Q: How did fpt fix the decoding stalls in batched serving?
+A: By interleaved prefill: a waiting prompt is processed one 256-token chunk at a time, with a batched decoding step after each chunk, cutting the worst gap between tokens from 12.1 s to 0.18 s.
+
+Q: What throughput does fpt reach when serving 16 requests at once?
+A: About 1,300 tokens per second with 16 slots on the RTX 4060 Laptop, roughly 8 times PyTorch int4.
+
+Q: Can fpt train models?
+A: Yes. fpt-train has its own GPU automatic differentiation, AdamW, a byte-level BPE trainer and GGUF export, so a model trained with fpt runs directly in the fpt-llm inference engine.
+
+Q: How was fpt's automatic differentiation verified?
+A: Its gradients were compared with central finite differences of an f64 CPU reference; with fp32-accurate 3xTF32 GEMMs the worst relative error was 3.4e-5.
+
+Q: Which tensor cores does fpt-train use?
+A: fpt-train runs its matrix products on the tensor cores in TF32 with fp32 accumulation, and offers a 3xTF32 mode with about fp32 accuracy.
+
+Q: What small model did fpt train from scratch?
+A: A 29-million-parameter Llama-style model (8 layers, width 512, 8 heads with 4 key-value heads) trained on the Rust standard library source and the Rust Book with an 8,192-token BPE vocabulary.
+
+Q: What tokenizer does fpt-train use?
+A: A byte-level BPE trained by fpt itself with the Llama 3 pre-tokenizer, here with 8,192 tokens, stored in the GGUF so that fpt-llm uses the same token ids.
+
+Q: How does fpt fine-tune the 8B model on an 8 GB GPU?
+A: With LoRA: the base weights stay frozen in Q4_0 and the GEMMs read the 4-bit blocks directly, while activation checkpointing keeps only each layer's input and recomputes one layer at a time during the backward pass.
+
+Q: Who uses fpt as a reference implementation?
+A: fpt is a research project; it compares itself with PyTorch, which it uses only as an external reference, not as a dependency.
+
+Q: What does the name fpt stand for?
+A: fpt is short for fastPytorch.
+
+Q: How does fpt compile its GPU kernels?
+A: The CUDA C++ kernels are compiled at run time with NVRTC for the exact GPU and model shape, then replayed through CUDA graphs.
+
+Q: How many bits does fpt use for the KV cache in 128k mode?
+A: 3 bits per value, after a Walsh-Hadamard rotation of every head vector.
+
+Q: Where does fpt keep the embedding table of Llama-3.1-8B?
+A: In host memory: only the rows of the tokens being processed are needed, so the 1 GB fp16 table does not take GPU memory.
+
+Q: What is the perplexity of fpt's 2.84 GB configuration?
+A: The 3,3,3,2 mix has a perplexity of 4.11 on the Rust Book, 13.9% above the Q4_0 model's 3.61.
+
+Q: Is generation quality still good with fpt's 2.84 GB weights?
+A: Yes: the generated text stays coherent, the decode path matches the prefill path in perplexity, and exact fp16 rescoring keeps the output head precise.

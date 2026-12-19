@@ -1,0 +1,10 @@
+== --kv int8 --interleave 0 (AC 1)
+Meta Llama 3.1 8B Instruct: weights 4.22 GB, KV 2.50 GB (16 slots x 2186 positions, int8), host 2.10 GB
+{"system": "fpt-batch16-kv8", "elapsed_s": 180.299, "requests": 159, "completed": 144, "prompt_tokens": 197782, "gen_tokens": 36879, "total_tokens": 234661, "tokens_per_s": 1301.510, "prefill_tok_s": 1667.615, "decode_tok_s": 595.239, "slots": 16, "interleave": 0, "decode_steps": 2295, "prefill_s": 118.602, "decode_s": 61.690, "tbt_p50_ms": 26.9, "tbt_p90_ms": 27.7, "tbt_p99_ms": 28.1, "tbt_max_ms": 12098.0, "ttft_p50_ms": 6422.0, "ttft_p90_ms": 11261.9, "latency_p50_s": 18.84, "latency_p90_s": 19.87}
+== --kv int8 --interleave 1 (AC 1)
+Meta Llama 3.1 8B Instruct: weights 4.22 GB, KV 2.50 GB (16 slots x 2186 positions, int8), host 2.10 GB
+{"system": "fpt-batch16-kv8", "elapsed_s": 180.062, "requests": 155, "completed": 140, "prompt_tokens": 192258, "gen_tokens": 37244, "total_tokens": 229502, "tokens_per_s": 1274.573, "prefill_tok_s": 1657.775, "decode_tok_s": 578.814, "slots": 16, "interleave": 1, "decode_steps": 2411, "prefill_s": 115.974, "decode_s": 64.078, "tbt_p50_ms": 27.3, "tbt_p90_ms": 176.1, "tbt_p99_ms": 181.0, "tbt_max_ms": 182.9, "ttft_p50_ms": 1107.8, "ttft_p90_ms": 2708.1, "latency_p50_s": 19.20, "latency_p90_s": 20.70}
+== --kv q3 --wq models/q/mix_3332.fptq --lm-bits 2 --interleave 1 (AC 1)
+Meta Llama 3.1 8B Instruct: weights 2.63 GB, KV 1.63 GB (16 slots x 2186 positions, int8), host 2.10 GB
+{"system": "fpt-batch16-kv8", "elapsed_s": 180.070, "requests": 160, "completed": 145, "prompt_tokens": 199648, "gen_tokens": 40071, "total_tokens": 239719, "tokens_per_s": 1331.251, "prefill_tok_s": 1487.702, "decode_tok_s": 870.193, "slots": 16, "interleave": 1, "decode_steps": 2589, "prefill_s": 134.199, "decode_s": 45.865, "tbt_p50_ms": 18.1, "tbt_p90_ms": 186.0, "tbt_p99_ms": 193.8, "tbt_max_ms": 197.6, "ttft_p50_ms": 1211.4, "ttft_p90_ms": 2839.6, "latency_p50_s": 18.36, "latency_p90_s": 19.79}
+results: bench/results/serve_cmp_20261214-141750.jsonl

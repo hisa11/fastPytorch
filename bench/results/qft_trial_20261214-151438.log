@@ -1,0 +1,3 @@
+layer  0: error 3.7297e2 -> 3.2182e2 (-13.7%)  57.3 s  [1.0 min, device peak 1.96 GB]
+layer  1: error 1.8084e3 -> 1.4337e3 (-20.7%)  57.5 s  [1.9 min, device peak 1.96 GB]
+all layers: error 2.1814e3 -> 1.7555e3 (-19.5%); wrote /tmp/claude-1000/s/124714002365/scratchpad/qft_trial.fptq

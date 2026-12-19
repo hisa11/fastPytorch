@@ -116,7 +116,7 @@ enum Op {
 
 enum AttnState {
     Naive { p: Buf },
-    Flash { o: Rc<Buf>, lse: Buf, bf16: bool, rope: Option<super::flash::RopeArgs>, _invf: Option<Rc<Buf>> },
+    Flash { o: Rc<Buf>, lse: Buf, bf16: bool, rope_cs: Option<Buf> },
 }
 
 fn naive_attn() -> bool {
@@ -265,7 +265,7 @@ impl Tape {
         let (o, lse) = super::flash::forward(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16)?;
         let out = Tensor::new(o, b * s, h * hd, rg);
         if rg {
-            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16, rope: None, _invf: None };
+            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16, rope_cs: None };
             self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
         }
         Ok(out)
@@ -301,15 +301,14 @@ impl Tape {
         let rg = self.record && (q.rg || k.rg || v.rg);
         let bf16 = dev.gemm_is_bf16();
         let rope = super::flash::RopeArgs { pos0, lbase: base.ln(), invf: invf.map_or(0, |b| b.ptr) };
-        let (o, lse) = super::flash::forward_rope(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16, rope)?;
+        let (o, lse, rope_cs) = super::flash::forward_rope(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16, rope)?;
         let out = Tensor::new(o, b * s, h * hd, rg);
         if rg {
             let state = AttnState::Flash {
                 o: out.buf.clone(),
                 lse: lse.unwrap(),
                 bf16,
-                rope: Some(rope),
-                _invf: invf.cloned(),
+                rope_cs: Some(rope_cs),
             };
             self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
         }
@@ -497,12 +496,12 @@ impl Tape {
                 Op::Attn { state, b, s, h, hkv, hd } => {
                     let (q, k, v) = (&ins[0], &ins[1], &ins[2]);
                     match state {
-                        AttnState::Flash { o, lse, bf16, rope, .. } => {
+                        AttnState::Flash { o, lse, bf16, rope_cs } => {
                             let dq = if q.rg { Some(gr.slot(dev, q, false)?) } else { None };
                             let dk = if k.rg { Some(gr.slot(dev, k, false)?) } else { None };
                             let dv = if v.rg { Some(gr.slot(dev, v, false)?) } else { None };
-                            if let Some(rp) = rope {
-                                super::flash::backward_rope(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16, rp)?;
+                            if let Some(cs) = rope_cs {
+                                super::flash::backward_rope(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16, cs.ptr)?;
                             } else {
                                 super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16)?;
                             }

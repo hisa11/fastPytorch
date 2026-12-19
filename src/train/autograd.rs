@@ -113,7 +113,7 @@ enum Op {
 
 enum AttnState {
     Naive { p: Buf },
-    Flash { o: Rc<Buf>, lse: Buf, bf16: bool },
+    Flash { o: Rc<Buf>, lse: Buf, bf16: bool, rope: Option<super::flash::RopeArgs>, _invf: Option<Rc<Buf>> },
 }
 
 fn naive_attn() -> bool {
@@ -262,7 +262,52 @@ impl Tape {
         let (o, lse) = super::flash::forward(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16)?;
         let out = Tensor::new(o, b * s, h * hd, rg);
         if rg {
-            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16 };
+            let state = AttnState::Flash { o: out.buf.clone(), lse: lse.unwrap(), bf16, rope: None, _invf: None };
+            self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
+        }
+        Ok(out)
+    }
+
+    /// Causal GQA attention with RoPE fused into Q/K loads (and inverse RoPE on dQ/dK writes).
+    /// When `FPT_ATTN=naive`, runs `rope_f` on Q/K followed by the naive attention path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_rope(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        b: usize,
+        s: usize,
+        h: usize,
+        hkv: usize,
+        hd: usize,
+        pos0: usize,
+        base: f32,
+        invf: Option<&Rc<Buf>>,
+    ) -> R<Tensor> {
+        assert_eq!(q.rows, b * s);
+        assert_eq!(q.cols, h * hd);
+        assert_eq!(k.cols, hkv * hd);
+        assert_eq!(h % hkv, 0);
+        if naive_attn() {
+            let qr = self.rope_f(q, h, hd, s, pos0, base, invf)?;
+            let kr = self.rope_f(k, hkv, hd, s, pos0, base, invf)?;
+            return self.attn(&qr, &kr, v, b, s, h, hkv, hd);
+        }
+        let dev = self.dev;
+        let rg = self.record && (q.rg || k.rg || v.rg);
+        let bf16 = dev.gemm_is_bf16();
+        let rope = super::flash::RopeArgs { pos0, lbase: base.ln(), invf: invf.map_or(0, |b| b.ptr) };
+        let (o, lse) = super::flash::forward_rope(dev, q.ptr(), k.ptr(), v.ptr(), b, s, h, hkv, hd, rg, bf16, rope)?;
+        let out = Tensor::new(o, b * s, h * hd, rg);
+        if rg {
+            let state = AttnState::Flash {
+                o: out.buf.clone(),
+                lse: lse.unwrap(),
+                bf16,
+                rope: Some(rope),
+                _invf: invf.cloned(),
+            };
             self.nodes.push(Node { op: Op::Attn { state, b, s, h, hkv, hd }, ins: vec![q.clone(), k.clone(), v.clone()], out: out.id });
         }
         Ok(out)
@@ -308,6 +353,18 @@ impl Tape {
         let y = self.dev.alloc(a.n())?;
         self.dev.launch("k_add", Dev::grid1(a.n()), 256, &[A::P(a.ptr()), A::P(b.ptr()), A::P(y.ptr), A::L(a.n() as i64), A::F(s)])?;
         Ok(self.push(Op::Add { s }, &[a, b], y, a.rows, a.cols))
+    }
+
+    /// Fused residual add and RMSNorm forward: `x_new = a + b`, `h = rms(x_new, g, eps)`.
+    /// Records the usual `Add` and `Rms` nodes so backward is unchanged.
+    pub fn add_rms(&mut self, a: &Tensor, b: &Tensor, g: &Tensor, eps: f32) -> R<(Tensor, Tensor)> {
+        assert_eq!(a.rows, b.rows);
+        assert_eq!(a.cols, b.cols);
+        assert_eq!(g.n(), a.cols);
+        let (x_buf, h_buf, rstd) = super::norm::add_rms(self.dev, a.ptr(), b.ptr(), g.ptr(), a.rows, a.cols, eps)?;
+        let x_new = self.push(Op::Add { s: 1.0 }, &[a, b], x_buf, a.rows, a.cols);
+        let h = self.push(Op::Rms { rstd }, &[&x_new, g], h_buf, a.rows, a.cols);
+        Ok((x_new, h))
     }
 
     /// Mean cross entropy of the rows of `logits` against `tgt` (< 0: ignored;
@@ -386,36 +443,9 @@ impl Tape {
                 Op::Rms { rstd } => {
                     let (x, g) = (&ins[0], &ins[1]);
                     let (n, d) = (x.rows, x.cols);
-                    // the kernel always writes dx; a throwaway buffer when x needs none
-                    let (dxp, acc, _tmp) = if x.rg {
-                        let (p, a) = gr.slot(dev, x, false)?;
-                        (p, a, None)
-                    } else {
-                        let t = dev.alloc(n * d)?;
-                        (t.ptr, false, Some(t))
-                    };
-                    let (dgp, _tmpg) = if g.rg {
-                        (gr.slot(dev, g, true)?.0, None)
-                    } else {
-                        let t = dev.zeros(d)?;
-                        (t.ptr, Some(t))
-                    };
-                    dev.launch(
-                        "k_rms_bwd",
-                        (n.div_ceil(16) as u32, 1, 1),
-                        256,
-                        &[
-                            A::P(x.ptr()),
-                            A::P(g.ptr()),
-                            A::P(rstd.ptr),
-                            A::P(dy.ptr),
-                            A::P(dxp),
-                            A::P(dgp),
-                            A::I(n as i32),
-                            A::I(d as i32),
-                            A::I(acc as i32),
-                        ],
-                    )?;
+                    let dx = if x.rg { Some(gr.slot(dev, x, false)?) } else { None };
+                    let dg = if g.rg { Some(gr.slot(dev, g, false)?) } else { None };
+                    super::norm::rms_bwd(dev, x.ptr(), g.ptr(), rstd.ptr, dy.ptr, dx, dg, n, d)?;
                 }
                 Op::Rope { nh, hd, s, pos0, lbase, invf } => {
                     let x = &ins[0];
@@ -442,11 +472,15 @@ impl Tape {
                 Op::Attn { state, b, s, h, hkv, hd } => {
                     let (q, k, v) = (&ins[0], &ins[1], &ins[2]);
                     match state {
-                        AttnState::Flash { o, lse, bf16 } => {
+                        AttnState::Flash { o, lse, bf16, rope, .. } => {
                             let dq = if q.rg { Some(gr.slot(dev, q, false)?) } else { None };
                             let dk = if k.rg { Some(gr.slot(dev, k, false)?) } else { None };
                             let dv = if v.rg { Some(gr.slot(dev, v, false)?) } else { None };
-                            super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16)?;
+                            if let Some(rp) = rope {
+                                super::flash::backward_rope(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16, rp)?;
+                            } else {
+                                super::flash::backward(dev, q.ptr(), k.ptr(), v.ptr(), o.ptr, lse.ptr, dy.ptr, dq, dk, dv, b, s, h, hkv, hd, bf16)?;
+                            }
                         }
                         AttnState::Naive { p } => {
                             let g = h / hkv;

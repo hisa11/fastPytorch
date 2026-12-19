@@ -303,5 +303,141 @@ fn train_attn_matches_f64_reference() {
         }
     }
 
+    // Fused RoPE + FlashAttention tests: both precisions, hd {64, 128}, s {1, 65, 200},
+    // pos0 {0, 7}, with and without invf table.
+    let base = 10000.0f32;
+    let lbase = base.ln();
+    let rope_freqs = |hd: usize, invf: Option<&[f32]>| -> Vec<f64> {
+        (0..hd / 2)
+            .map(|pr| match invf {
+                Some(t) => t[pr] as f64,
+                None => (-2.0 * pr as f64 / hd as f64 * lbase as f64).exp(),
+            })
+            .collect()
+    };
+    let unrope_f64 = |dx: &[f64], nh: usize, hd: usize, s: usize, pos0: usize, freqs: &[f64]| -> Vec<f64> {
+        let mut y = vec![0f64; dx.len()];
+        let stride = nh * hd;
+        for bi in 0..b {
+            for r in 0..s {
+                let pos = (r + pos0) as f64;
+                for hi in 0..nh {
+                    let off = (bi * s + r) * stride + hi * hd;
+                    for pr in 0..hd / 2 {
+                        let ang = pos * freqs[pr];
+                        let (sn, cs) = (ang.sin(), ang.cos());
+                        let a = dx[off + 2 * pr];
+                        let c = dx[off + 2 * pr + 1];
+                        y[off + 2 * pr] = a * cs + c * sn;
+                        y[off + 2 * pr + 1] = -a * sn + c * cs;
+                    }
+                }
+            }
+        }
+        y
+    };
+    for &hd in &[64usize, 128] {
+        for &s in &[1usize, 65, 200] {
+            let (h, hkv) = (4usize, 2usize);
+            for &pos0 in &[0usize, 7] {
+                for &use_invf in &[false, true] {
+                    seed += 1;
+                    let mut rng = Rng::new(seed);
+                    let hq = rng.vec(b * s * h * hd, 0.5);
+                    let hk = rng.vec(b * s * hkv * hd, 0.5);
+                    let hv = rng.vec(b * s * hkv * hd, 0.5);
+                    let hdout = rng.vec(b * s * h * hd, 0.5);
+                    let invf_host: Option<Vec<f32>> = if use_invf {
+                        Some((0..hd / 2).map(|i| 0.01 + 0.5 * (i as f32 + 1.0) / (hd as f32)).collect())
+                    } else {
+                        None
+                    };
+                    let freqs = rope_freqs(hd, invf_host.as_deref());
+                    let qr = {
+                        let mut y = vec![0f32; hq.len()];
+                        let stride = h * hd;
+                        for bi in 0..b {
+                            for r in 0..s {
+                                let pos = (r + pos0) as f64;
+                                for hi in 0..h {
+                                    let off = (bi * s + r) * stride + hi * hd;
+                                    for pr in 0..hd / 2 {
+                                        let ang = pos * freqs[pr];
+                                        let (sn, cs) = (ang.sin(), ang.cos());
+                                        let a = hq[off + 2 * pr] as f64;
+                                        let c = hq[off + 2 * pr + 1] as f64;
+                                        y[off + 2 * pr] = (a * cs - c * sn) as f32;
+                                        y[off + 2 * pr + 1] = (a * sn + c * cs) as f32;
+                                    }
+                                }
+                            }
+                        }
+                        y
+                    };
+                    let kr = {
+                        let mut y = vec![0f32; hk.len()];
+                        let stride = hkv * hd;
+                        for bi in 0..b {
+                            for r in 0..s {
+                                let pos = (r + pos0) as f64;
+                                for hi in 0..hkv {
+                                    let off = (bi * s + r) * stride + hi * hd;
+                                    for pr in 0..hd / 2 {
+                                        let ang = pos * freqs[pr];
+                                        let (sn, cs) = (ang.sin(), ang.cos());
+                                        let a = hk[off + 2 * pr] as f64;
+                                        let c = hk[off + 2 * pr + 1] as f64;
+                                        y[off + 2 * pr] = (a * cs - c * sn) as f32;
+                                        y[off + 2 * pr + 1] = (a * sn + c * cs) as f32;
+                                    }
+                                }
+                            }
+                        }
+                        y
+                    };
+                    let r_rot = ref_attn(&qr, &kr, &hv, &hdout, b, s, h, hkv, hd);
+                    let want_dq = unrope_f64(&r_rot.dq, h, hd, s, pos0, &freqs);
+                    let want_dk = unrope_f64(&r_rot.dk, hkv, hd, s, pos0, &freqs);
+                    let (mq, mk, mv, mdo) = (abs_max(&hq), abs_max(&hk), abs_max(&hv), abs_max(&hdout));
+                    let dq_floor = (mdo * mv * mk).max(1e-6);
+                    let dk_floor = (mdo * mv * mq).max(1e-6);
+
+                    let dq_buf = dev.upload(&hq).unwrap();
+                    let dk_buf = dev.upload(&hk).unwrap();
+                    let dv_buf = dev.upload(&hv).unwrap();
+                    let ddo_buf = dev.upload(&hdout).unwrap();
+                    let invf_buf = invf_host.as_ref().map(|t| dev.upload(t).unwrap());
+                    let rope = flash::RopeArgs { pos0, lbase, invf: invf_buf.as_ref().map_or(0, |x| x.ptr) };
+
+                    for &(bf16, pname, tol) in &precisions {
+                        let (o_buf, lse_buf) = flash::forward_rope(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true, bf16, rope).unwrap();
+                        let lse = lse_buf.unwrap();
+                        let go = dev.alloc(hq.len()).unwrap();
+                        let gk = dev.alloc(hk.len()).unwrap();
+                        let gv = dev.alloc(hv.len()).unwrap();
+                        flash::backward_rope(
+                            dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr,
+                            Some((go.ptr, false)), Some((gk.ptr, false)), Some((gv.ptr, false)),
+                            b, s, h, hkv, hd, bf16, rope,
+                        ).unwrap();
+                        let eo = rel_err(&o_buf.read().unwrap(), &r_rot.o, 1e-6);
+                        let eq = rel_err(&go.read().unwrap(), &want_dq, dq_floor);
+                        let ek = rel_err(&gk.read().unwrap(), &want_dk, dk_floor);
+                        let ev = rel_err(&gv.read().unwrap(), &r_rot.dv, 1e-6);
+                        let ok = eo <= tol && eq <= tol && ek <= tol && ev <= tol;
+                        println!(
+                            "rope hd={hd:<3} s={s:<3} pos0={pos0} invf={} {pname:<6}: O={eo:.2e} dQ={eq:.2e} dK={ek:.2e} dV={ev:.2e} {}",
+                            use_invf as u8,
+                            if ok { "ok" } else { "FAIL" }
+                        );
+                        if !ok {
+                            fails.push(format!("rope hd={hd} s={s} pos0={pos0} invf={} {pname}: O={eo:.2e} dQ={eq:.2e} dK={ek:.2e} dV={ev:.2e}", use_invf as u8));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     assert!(fails.is_empty(), "{} flash attention case(s) out of tolerance:\n{}", fails.len(), fails.join("\n"));
 }

@@ -20,6 +20,15 @@ use super::dev::{A, Buf, Dev};
 
 type R<T> = Result<T, String>;
 
+/// Optional RoPE parameters fused into flash attention Q/K loads and dQ/dK stores.
+#[derive(Clone, Copy)]
+pub struct RopeArgs {
+    pub pos0: usize,
+    pub lbase: f32,
+    /// Optional device pointer to `hd / 2` inverse frequencies (`0` uses `lbase`).
+    pub invf: u64,
+}
+
 /// Forward pass: `o = attn(q, k, v)`, plus per-row `lse` (`b * h * s` f32) when `save_lse`.
 /// `bf16` selects the bf16 tensor-core path (true) or the 3xTF32 path (false); pass the
 /// same flag to `backward`.
@@ -37,38 +46,89 @@ pub fn forward(
     save_lse: bool,
     bf16: bool,
 ) -> R<(Buf, Option<Buf>)> {
+    fwd_impl(dev, q, k, v, b, s, h, hkv, hd, save_lse, bf16, None)
+}
+
+/// Forward pass with RoPE fused into the Q and K tile loads.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_rope(
+    dev: &'static Dev,
+    q: u64,
+    k: u64,
+    v: u64,
+    b: usize,
+    s: usize,
+    h: usize,
+    hkv: usize,
+    hd: usize,
+    save_lse: bool,
+    bf16: bool,
+    rope: RopeArgs,
+) -> R<(Buf, Option<Buf>)> {
+    fwd_impl(dev, q, k, v, b, s, h, hkv, hd, save_lse, bf16, Some(rope))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fwd_impl(
+    dev: &'static Dev,
+    q: u64,
+    k: u64,
+    v: u64,
+    b: usize,
+    s: usize,
+    h: usize,
+    hkv: usize,
+    hd: usize,
+    save_lse: bool,
+    bf16: bool,
+    rope: Option<RopeArgs>,
+) -> R<(Buf, Option<Buf>)> {
     let o = dev.alloc(b * s * h * hd)?;
     let lse = if save_lse { Some(dev.alloc(b * h * s)?) } else { None };
     let lse_p = lse.as_ref().map_or(0, |x| x.ptr);
     let exact = !bf16;
-    let (name, bm, block) = match (exact, hd) {
-        (true, 16) => ("k_flash_fwd_x16", 16, 32),
-        (true, 32) => ("k_flash_fwd_x32", 16, 32),
-        (true, 64) => ("k_flash_fwd_x64", 16, 32),
-        (true, 128) => ("k_flash_fwd_x128", 16, 32),
-        (false, 16) => ("k_flash_fwd_16", 64, 128),
-        (false, 32) => ("k_flash_fwd_32", 64, 128),
-        (false, 64) => ("k_flash_fwd_64", 64, 128),
-        (false, 128) => ("k_flash_fwd_128", 64, 128),
+    let (name, bm, block) = match (rope.is_some(), exact, hd) {
+        (false, true, 16) => ("k_flash_fwd_x16", 16, 32),
+        (false, true, 32) => ("k_flash_fwd_x32", 16, 32),
+        (false, true, 64) => ("k_flash_fwd_x64", 16, 32),
+        (false, true, 128) => ("k_flash_fwd_x128", 16, 32),
+        (false, false, 16) => ("k_flash_fwd_16", 64, 128),
+        (false, false, 32) => ("k_flash_fwd_32", 64, 128),
+        (false, false, 64) => ("k_flash_fwd_64", 64, 128),
+        (false, false, 128) => ("k_flash_fwd_128", 64, 128),
+        (true, true, 16) => ("k_flash_fwd_xr16", 16, 32),
+        (true, true, 32) => ("k_flash_fwd_xr32", 16, 32),
+        (true, true, 64) => ("k_flash_fwd_xr64", 16, 32),
+        (true, true, 128) => ("k_flash_fwd_xr128", 16, 32),
+        (true, false, 16) => ("k_flash_fwd_r16", 64, 128),
+        (true, false, 32) => ("k_flash_fwd_r32", 64, 128),
+        (true, false, 64) => ("k_flash_fwd_r64", 64, 128),
+        (true, false, 128) => ("k_flash_fwd_r128", 64, 128),
         _ => return Err(format!("flash attention: unsupported hd={hd}")),
     };
     let grid = (s.div_ceil(bm) as u32, h as u32, b as u32);
     let g = h / hkv;
+    let mut args = vec![
+        A::P(q),
+        A::P(k),
+        A::P(v),
+        A::P(o.ptr),
+        A::P(lse_p),
+        A::I(s as i32),
+        A::I(h as i32),
+        A::I(hkv as i32),
+        A::I(g as i32),
+    ];
+    if let Some(rp) = rope {
+        args.push(A::I(rp.pos0 as i32));
+        args.push(A::F(rp.lbase));
+        args.push(A::P(rp.invf));
+    }
     dev.launch_l(
         name,
         grid,
         block,
-        &[
-            A::P(q),
-            A::P(k),
-            A::P(v),
-            A::P(o.ptr),
-            A::P(lse_p),
-            A::I(s as i32),
-            A::I(h as i32),
-            A::I(hkv as i32),
-            A::I(g as i32),
-        ],
+        &args,
         Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
     )?;
     Ok((o, lse))
@@ -96,6 +156,53 @@ pub fn backward(
     hd: usize,
     bf16: bool,
 ) -> R<()> {
+    bwd_impl(dev, q, k, v, o, lse, dout, dq, dk, dv, b, s, h, hkv, hd, bf16, None)
+}
+
+/// Backward pass with RoPE fused into Q/K recomputation and inverse RoPE on dQ/dK writes.
+#[allow(clippy::too_many_arguments)]
+pub fn backward_rope(
+    dev: &'static Dev,
+    q: u64,
+    k: u64,
+    v: u64,
+    o: u64,
+    lse: u64,
+    dout: u64,
+    dq: Option<(u64, bool)>,
+    dk: Option<(u64, bool)>,
+    dv: Option<(u64, bool)>,
+    b: usize,
+    s: usize,
+    h: usize,
+    hkv: usize,
+    hd: usize,
+    bf16: bool,
+    rope: RopeArgs,
+) -> R<()> {
+    bwd_impl(dev, q, k, v, o, lse, dout, dq, dk, dv, b, s, h, hkv, hd, bf16, Some(rope))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bwd_impl(
+    dev: &'static Dev,
+    q: u64,
+    k: u64,
+    v: u64,
+    o: u64,
+    lse: u64,
+    dout: u64,
+    dq: Option<(u64, bool)>,
+    dk: Option<(u64, bool)>,
+    dv: Option<(u64, bool)>,
+    b: usize,
+    s: usize,
+    h: usize,
+    hkv: usize,
+    hd: usize,
+    bf16: bool,
+    rope: Option<RopeArgs>,
+) -> R<()> {
     if dq.is_none() && dk.is_none() && dv.is_none() {
         return Ok(());
     }
@@ -112,36 +219,50 @@ pub fn backward(
     )?;
     let exact = !bf16;
     if let Some((pq, acc_q)) = dq {
-        let (name, bm, block) = match (exact, hd) {
-            (true, 16) => ("k_flash_bwd_dq_x16", 16, 32),
-            (true, 32) => ("k_flash_bwd_dq_x32", 16, 32),
-            (true, 64) => ("k_flash_bwd_dq_x64", 16, 32),
-            (true, 128) => ("k_flash_bwd_dq_x128", 16, 32),
-            (false, 16) => ("k_flash_bwd_dq_16", 64, 128),
-            (false, 32) => ("k_flash_bwd_dq_32", 64, 128),
-            (false, 64) => ("k_flash_bwd_dq_64", 64, 128),
-            (false, 128) => ("k_flash_bwd_dq_128", 32, 64),
+        let (name, bm, block) = match (rope.is_some(), exact, hd) {
+            (false, true, 16) => ("k_flash_bwd_dq_x16", 16, 32),
+            (false, true, 32) => ("k_flash_bwd_dq_x32", 16, 32),
+            (false, true, 64) => ("k_flash_bwd_dq_x64", 16, 32),
+            (false, true, 128) => ("k_flash_bwd_dq_x128", 16, 32),
+            (false, false, 16) => ("k_flash_bwd_dq_16", 64, 128),
+            (false, false, 32) => ("k_flash_bwd_dq_32", 64, 128),
+            (false, false, 64) => ("k_flash_bwd_dq_64", 64, 128),
+            (false, false, 128) => ("k_flash_bwd_dq_128", 32, 64),
+            (true, true, 16) => ("k_flash_bwd_dq_xr16", 16, 32),
+            (true, true, 32) => ("k_flash_bwd_dq_xr32", 16, 32),
+            (true, true, 64) => ("k_flash_bwd_dq_xr64", 16, 32),
+            (true, true, 128) => ("k_flash_bwd_dq_xr128", 16, 32),
+            (true, false, 16) => ("k_flash_bwd_dq_r16", 64, 128),
+            (true, false, 32) => ("k_flash_bwd_dq_r32", 64, 128),
+            (true, false, 64) => ("k_flash_bwd_dq_r64", 64, 128),
+            (true, false, 128) => ("k_flash_bwd_dq_r128", 32, 64),
             _ => return Err(format!("flash attention: unsupported hd={hd}")),
         };
         let grid = (s.div_ceil(bm) as u32, h as u32, b as u32);
+        let mut args = vec![
+            A::P(q),
+            A::P(k),
+            A::P(v),
+            A::P(dout),
+            A::P(lse),
+            A::P(d_buf.ptr),
+            A::P(pq),
+            A::I(s as i32),
+            A::I(h as i32),
+            A::I(hkv as i32),
+            A::I(g as i32),
+            A::I(acc_q as i32),
+        ];
+        if let Some(rp) = rope {
+            args.push(A::I(rp.pos0 as i32));
+            args.push(A::F(rp.lbase));
+            args.push(A::P(rp.invf));
+        }
         dev.launch_l(
             name,
             grid,
             block,
-            &[
-                A::P(q),
-                A::P(k),
-                A::P(v),
-                A::P(dout),
-                A::P(lse),
-                A::P(d_buf.ptr),
-                A::P(pq),
-                A::I(s as i32),
-                A::I(h as i32),
-                A::I(hkv as i32),
-                A::I(g as i32),
-                A::I(acc_q as i32),
-            ],
+            &args,
             Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
         )?;
     }
@@ -150,40 +271,54 @@ pub fn backward(
         let (pv, acc_v) = dv.unwrap_or((0, false));
         let do_k = dk.is_some() as i32;
         let do_v = dv.is_some() as i32;
-        let (name, bn, block) = match (exact, hd) {
-            (true, 16) => ("k_flash_bwd_dkv_x16", 16, 32),
-            (true, 32) => ("k_flash_bwd_dkv_x32", 16, 32),
-            (true, 64) => ("k_flash_bwd_dkv_x64", 16, 32),
-            (true, 128) => ("k_flash_bwd_dkv_x128", 16, 32),
-            (false, 16) => ("k_flash_bwd_dkv_16", 64, 128),
-            (false, 32) => ("k_flash_bwd_dkv_32", 64, 128),
-            (false, 64) => ("k_flash_bwd_dkv_64", 64, 128),
-            (false, 128) => ("k_flash_bwd_dkv_128", 32, 64),
+        let (name, bn, block) = match (rope.is_some(), exact, hd) {
+            (false, true, 16) => ("k_flash_bwd_dkv_x16", 16, 32),
+            (false, true, 32) => ("k_flash_bwd_dkv_x32", 16, 32),
+            (false, true, 64) => ("k_flash_bwd_dkv_x64", 16, 32),
+            (false, true, 128) => ("k_flash_bwd_dkv_x128", 16, 32),
+            (false, false, 16) => ("k_flash_bwd_dkv_16", 64, 128),
+            (false, false, 32) => ("k_flash_bwd_dkv_32", 64, 128),
+            (false, false, 64) => ("k_flash_bwd_dkv_64", 64, 128),
+            (false, false, 128) => ("k_flash_bwd_dkv_128", 32, 64),
+            (true, true, 16) => ("k_flash_bwd_dkv_xr16", 16, 32),
+            (true, true, 32) => ("k_flash_bwd_dkv_xr32", 16, 32),
+            (true, true, 64) => ("k_flash_bwd_dkv_xr64", 16, 32),
+            (true, true, 128) => ("k_flash_bwd_dkv_xr128", 16, 32),
+            (true, false, 16) => ("k_flash_bwd_dkv_r16", 64, 128),
+            (true, false, 32) => ("k_flash_bwd_dkv_r32", 64, 128),
+            (true, false, 64) => ("k_flash_bwd_dkv_r64", 64, 128),
+            (true, false, 128) => ("k_flash_bwd_dkv_r128", 32, 64),
             _ => return Err(format!("flash attention: unsupported hd={hd}")),
         };
         let grid = (s.div_ceil(bn) as u32, hkv as u32, b as u32);
+        let mut args = vec![
+            A::P(q),
+            A::P(k),
+            A::P(v),
+            A::P(dout),
+            A::P(lse),
+            A::P(d_buf.ptr),
+            A::P(pk),
+            A::P(pv),
+            A::I(s as i32),
+            A::I(h as i32),
+            A::I(hkv as i32),
+            A::I(g as i32),
+            A::I(acc_k as i32),
+            A::I(acc_v as i32),
+            A::I(do_k),
+            A::I(do_v),
+        ];
+        if let Some(rp) = rope {
+            args.push(A::I(rp.pos0 as i32));
+            args.push(A::F(rp.lbase));
+            args.push(A::P(rp.invf));
+        }
         dev.launch_l(
             name,
             grid,
             block,
-            &[
-                A::P(q),
-                A::P(k),
-                A::P(v),
-                A::P(dout),
-                A::P(lse),
-                A::P(d_buf.ptr),
-                A::P(pk),
-                A::P(pv),
-                A::I(s as i32),
-                A::I(h as i32),
-                A::I(hkv as i32),
-                A::I(g as i32),
-                A::I(acc_k as i32),
-                A::I(acc_v as i32),
-                A::I(do_k),
-                A::I(do_v),
-            ],
+            &args,
             Some(|| format!("{name} b{b} s{s} h{h} hkv{hkv}")),
         )?;
     }
@@ -268,6 +403,20 @@ FI void fa_mma_bf16(float (&c)[4], const unsigned (&a)[4], const unsigned (&b)[2
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+FI float2 fa_unrope_pair(float2 v, int pos, float invf) {
+  float sn, cs;
+  sincosf((float)pos * invf, &sn, &cs);
+  return {v.x * cs + v.y * sn, -v.x * sn + v.y * cs};
+}
+
+template <int FA_HD, int FA_THREADS>
+FI void fa_init_invf(float* invf_s, const float* __restrict__ invf_g, float lbase) {
+  const int tid = threadIdx.x;
+  for (int i = tid; i < FA_HD / 2; i += FA_THREADS) {
+    invf_s[i] = invf_g ? invf_g[i] : expf(-2.f * (float)i / (float)FA_HD * lbase);
+  }
+}
+
 template <int FA_ROWS, int FA_HD, int FA_HD_PAD, int FA_THREADS>
 FI void fa_load_bf16(fa_u16 (&smem)[FA_ROWS][FA_HD_PAD], const float* __restrict__ gmem,
                      int row0, int max_rows, int stride) {
@@ -292,9 +441,38 @@ FI void fa_load_bf16(fa_u16 (&smem)[FA_ROWS][FA_HD_PAD], const float* __restrict
   }
 }
 
-template <int FA_HD, int FA_BM, int FA_BN>
+template <int FA_ROWS, int FA_HD, int FA_HD_PAD, int FA_THREADS>
+FI void fa_load_bf16_rope(fa_u16 (&smem)[FA_ROWS][FA_HD_PAD], const float* __restrict__ gmem,
+                          int row0, int max_rows, int stride, int pos0, const float* invf_s) {
+  constexpr int FA_VEC = FA_HD / 4;
+  constexpr int FA_TOTAL = FA_ROWS * FA_VEC;
+  const int tid = threadIdx.x;
+#pragma unroll
+  for (int i = tid; i < FA_TOTAL; i += FA_THREADS) {
+    const int r = i / FA_VEC;
+    const int v = i - r * FA_VEC;
+    const int gr = row0 + r;
+    unsigned p0 = 0u, p1 = 0u;
+    if (gr < max_rows) {
+      const float4 x = *reinterpret_cast<const float4*>(gmem + (i64)gr * stride + v * 4);
+      const float pos = (float)(gr + pos0);
+      float sn0, cs0, sn1, cs1;
+      sincosf(pos * invf_s[v * 2], &sn0, &cs0);
+      sincosf(pos * invf_s[v * 2 + 1], &sn1, &cs1);
+      p0 = fa_pack_bf16(x.x * cs0 - x.y * sn0, x.x * sn0 + x.y * cs0);
+      p1 = fa_pack_bf16(x.z * cs1 - x.w * sn1, x.z * sn1 + x.w * cs1);
+    }
+    uint2 out;
+    out.x = p0;
+    out.y = p1;
+    *reinterpret_cast<uint2*>(&smem[r][v * 4]) = out;
+  }
+}
+
+template <int FA_HD, int FA_BM, int FA_BN, bool FA_ROPE>
 FI void fa_fwd_body(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
-                    float* __restrict__ O, float* __restrict__ LSE, int S, int H, int Hkv, int G) {
+                    float* __restrict__ O, float* __restrict__ LSE, int S, int H, int Hkv, int G,
+                    int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 8;
   constexpr int FA_WARPS = FA_BM / 16;
   constexpr int FA_THREADS = FA_WARPS * 32;
@@ -305,6 +483,7 @@ FI void fa_fwd_body(const float* __restrict__ Q, const float* __restrict__ K, co
   __align__(16) __shared__ fa_u16 Qs[FA_BM][FA_HD_PAD];
   __align__(16) __shared__ fa_u16 Ks[FA_BN][FA_HD_PAD];
   __align__(16) __shared__ fa_u16 Vs[FA_BN][FA_HD_PAD];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int q0 = blockIdx.x * FA_BM;
   const int hi = blockIdx.y;
@@ -324,7 +503,13 @@ FI void fa_fwd_body(const float* __restrict__ Q, const float* __restrict__ K, co
   const float* v_ptr = V + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
   float* o_ptr = O + (i64)bi * S * q_stride + (i64)hi * FA_HD;
 
-  fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, FA_THREADS>(invf_s, invf_g, lbase);
+    __syncthreads();
+    fa_load_bf16_rope<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+  } else {
+    fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+  }
 
   float o_acc[FA_DT][4];
 #pragma unroll
@@ -340,7 +525,11 @@ FI void fa_fwd_body(const float* __restrict__ Q, const float* __restrict__ K, co
   const int q_max = min(S - 1, q0 + FA_BM - 1);
 
   for (int k0 = 0; k0 <= q_max; k0 += FA_BN) {
-    fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+    if (FA_ROPE) {
+      fa_load_bf16_rope<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+    } else {
+      fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+    }
     fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Vs, v_ptr, k0, S, kv_stride);
     __syncthreads();
 
@@ -488,10 +677,11 @@ FI void fa_fwd_body(const float* __restrict__ Q, const float* __restrict__ K, co
   }
 }
 
-template <int FA_HD, int FA_BM, int FA_BN>
+template <int FA_HD, int FA_BM, int FA_BN, bool FA_ROPE>
 FI void fa_bwd_dq_body(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
                        const float* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ D,
-                       float* __restrict__ dQ, int S, int H, int Hkv, int G, int acc) {
+                       float* __restrict__ dQ, int S, int H, int Hkv, int G, int acc,
+                       int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 8;
   constexpr int FA_WARPS = FA_BM / 16;
   constexpr int FA_THREADS = FA_WARPS * 32;
@@ -503,6 +693,7 @@ FI void fa_bwd_dq_body(const float* __restrict__ Q, const float* __restrict__ K,
   __align__(16) __shared__ fa_u16 dOs[FA_BM][FA_HD_PAD];
   __align__(16) __shared__ fa_u16 Ks[FA_BN][FA_HD_PAD];
   __align__(16) __shared__ fa_u16 Vs[FA_BN][FA_HD_PAD];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int q0 = blockIdx.x * FA_BM;
   const int hi = blockIdx.y;
@@ -524,7 +715,13 @@ FI void fa_bwd_dq_body(const float* __restrict__ Q, const float* __restrict__ K,
   float* dq_ptr = dQ + (i64)bi * S * q_stride + (i64)hi * FA_HD;
   const i64 lse_off = (i64)(bi * H + hi) * S;
 
-  fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, FA_THREADS>(invf_s, invf_g, lbase);
+    __syncthreads();
+    fa_load_bf16_rope<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+  } else {
+    fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+  }
   fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(dOs, do_ptr, q0, S, q_stride);
 
   const int gq0 = q0 + r0 + g;
@@ -545,7 +742,11 @@ FI void fa_bwd_dq_body(const float* __restrict__ Q, const float* __restrict__ K,
   const int q_max = min(S - 1, q0 + FA_BM - 1);
 
   for (int k0 = 0; k0 <= q_max; k0 += FA_BN) {
-    fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+    if (FA_ROPE) {
+      fa_load_bf16_rope<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+    } else {
+      fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+    }
     fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Vs, v_ptr, k0, S, kv_stride);
     __syncthreads();
 
@@ -629,23 +830,26 @@ FI void fa_bwd_dq_body(const float* __restrict__ Q, const float* __restrict__ K,
     if (gq0 < S) {
       float2* dst = reinterpret_cast<float2*>(dq_ptr + (i64)gq0 * q_stride + d);
       float2 v0 = {dq_acc[dt][0] * scale, dq_acc[dt][1] * scale};
+      if (FA_ROPE) v0 = fa_unrope_pair(v0, gq0 + pos0, invf_s[d >> 1]);
       if (acc) { float2 old = *dst; v0.x += old.x; v0.y += old.y; }
       *dst = v0;
     }
     if (gq1 < S) {
       float2* dst = reinterpret_cast<float2*>(dq_ptr + (i64)gq1 * q_stride + d);
       float2 v1 = {dq_acc[dt][2] * scale, dq_acc[dt][3] * scale};
+      if (FA_ROPE) v1 = fa_unrope_pair(v1, gq1 + pos0, invf_s[d >> 1]);
       if (acc) { float2 old = *dst; v1.x += old.x; v1.y += old.y; }
       *dst = v1;
     }
   }
 }
 
-template <int FA_HD, int FA_BM, int FA_BN>
+template <int FA_HD, int FA_BM, int FA_BN, bool FA_ROPE>
 FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
                         const float* __restrict__ dO, const float* __restrict__ LSE, const float* __restrict__ D,
                         float* __restrict__ dK, float* __restrict__ dV,
-                        int S, int H, int Hkv, int G, int acc_k, int acc_v, int do_k, int do_v) {
+                        int S, int H, int Hkv, int G, int acc_k, int acc_v, int do_k, int do_v,
+                        int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 8;
   constexpr int FA_WARPS = FA_BN / 16;
   constexpr int FA_THREADS = FA_WARPS * 32;
@@ -659,6 +863,7 @@ FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K
   __align__(16) __shared__ fa_u16 dOs[FA_BM][FA_HD_PAD];
   __shared__ float lse_s[FA_BM];
   __shared__ float d_s[FA_BM];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int k0 = blockIdx.x * FA_BN;
   const int hki = blockIdx.y;
@@ -675,7 +880,13 @@ FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K
   const float* k_ptr = K + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
   const float* v_ptr = V + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
 
-  fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, FA_THREADS>(invf_s, invf_g, lbase);
+    __syncthreads();
+    fa_load_bf16_rope<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+  } else {
+    fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Ks, k_ptr, k0, S, kv_stride);
+  }
   fa_load_bf16<FA_BN, FA_HD, FA_HD_PAD, FA_THREADS>(Vs, v_ptr, k0, S, kv_stride);
 
   float dk_acc[FA_DT][4];
@@ -700,7 +911,11 @@ FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K
     const float* d_ptr = D + (i64)(bi * H + hi) * S;
 
     for (int q0 = q0_start; q0 < S; q0 += FA_BM) {
-      fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+      if (FA_ROPE) {
+        fa_load_bf16_rope<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+      } else {
+        fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(Qs, q_ptr, q0, S, q_stride);
+      }
       fa_load_bf16<FA_BM, FA_HD, FA_HD_PAD, FA_THREADS>(dOs, do_ptr, q0, S, q_stride);
       for (int i = tid; i < FA_BM; i += FA_THREADS) {
         const int gq = q0 + i;
@@ -850,12 +1065,14 @@ FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K
       if (gk0 < S) {
         float2* dst = reinterpret_cast<float2*>(dk_ptr + (i64)gk0 * kv_stride + d);
         float2 v0 = {dk_acc[dt][0] * scale, dk_acc[dt][1] * scale};
+        if (FA_ROPE) v0 = fa_unrope_pair(v0, gk0 + pos0, invf_s[d >> 1]);
         if (acc_k) { float2 old = *dst; v0.x += old.x; v0.y += old.y; }
         *dst = v0;
       }
       if (gk1 < S) {
         float2* dst = reinterpret_cast<float2*>(dk_ptr + (i64)gk1 * kv_stride + d);
         float2 v1 = {dk_acc[dt][2] * scale, dk_acc[dt][3] * scale};
+        if (FA_ROPE) v1 = fa_unrope_pair(v1, gk1 + pos0, invf_s[d >> 1]);
         if (acc_k) { float2 old = *dst; v1.x += old.x; v1.y += old.y; }
         *dst = v1;
       }
@@ -867,21 +1084,41 @@ FI void fa_bwd_dkv_body(const float* __restrict__ Q, const float* __restrict__ K
   extern "C" __global__ void __launch_bounds__(thr)                                                         \
       k_flash_fwd_##hd(const float* Q, const float* K, const float* V, float* O, float* LSE, int S, int H,  \
                        int Hkv, int G) {                                                                    \
-    fa_fwd_body<hd, bm, bn>(Q, K, V, O, LSE, S, H, Hkv, G);                                                 \
+    fa_fwd_body<hd, bm, bn, false>(Q, K, V, O, LSE, S, H, Hkv, G, 0, 0.f, nullptr);                         \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(thr)                                                         \
+      k_flash_fwd_r##hd(const float* Q, const float* K, const float* V, float* O, float* LSE, int S, int H, \
+                        int Hkv, int G, int pos0, float lbase, const float* invf) {                         \
+    fa_fwd_body<hd, bm, bn, true>(Q, K, V, O, LSE, S, H, Hkv, G, pos0, lbase, invf);                        \
   }
 #define FA_DQ_ENTRY(hd, bm, bn, thr)                                                                        \
   extern "C" __global__ void __launch_bounds__(thr)                                                         \
       k_flash_bwd_dq_##hd(const float* Q, const float* K, const float* V, const float* dO,                  \
                           const float* LSE, const float* D, float* dQ, int S, int H, int Hkv, int G,        \
                           int acc) {                                                                        \
-    fa_bwd_dq_body<hd, bm, bn>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc);                                 \
+    fa_bwd_dq_body<hd, bm, bn, false>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc, 0, 0.f, nullptr);         \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(thr)                                                         \
+      k_flash_bwd_dq_r##hd(const float* Q, const float* K, const float* V, const float* dO,                 \
+                           const float* LSE, const float* D, float* dQ, int S, int H, int Hkv, int G,       \
+                           int acc, int pos0, float lbase, const float* invf) {                             \
+    fa_bwd_dq_body<hd, bm, bn, true>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc, pos0, lbase, invf);        \
   }
 #define FA_DKV_ENTRY(hd, bm, bn, thr)                                                                       \
   extern "C" __global__ void __launch_bounds__(thr)                                                         \
       k_flash_bwd_dkv_##hd(const float* Q, const float* K, const float* V, const float* dO,                 \
                            const float* LSE, const float* D, float* dK, float* dV, int S, int H, int Hkv,   \
                            int G, int acc_k, int acc_v, int do_k, int do_v) {                               \
-    fa_bwd_dkv_body<hd, bm, bn>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v);       \
+    fa_bwd_dkv_body<hd, bm, bn, false>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v, \
+                                       0, 0.f, nullptr);                                                    \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(thr)                                                         \
+      k_flash_bwd_dkv_r##hd(const float* Q, const float* K, const float* V, const float* dO,                \
+                            const float* LSE, const float* D, float* dK, float* dV, int S, int H, int Hkv,  \
+                            int G, int acc_k, int acc_v, int do_k, int do_v, int pos0, float lbase,         \
+                            const float* invf) {                                                            \
+    fa_bwd_dkv_body<hd, bm, bn, true>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v,  \
+                                      pos0, lbase, invf);                                                   \
   }
 
 FA_FWD_ENTRY(16, 64, 64, 128)
@@ -930,16 +1167,41 @@ FI void fa_load_f32_16(float (&smem)[16][FA_HD_PAD], const float* __restrict__ g
   }
 }
 
-template <int FA_HD>
+template <int FA_HD, int FA_HD_PAD>
+FI void fa_load_f32_16_rope(float (&smem)[16][FA_HD_PAD], const float* __restrict__ gmem,
+                            int row0, int max_rows, int stride, int pos0, const float* invf_s) {
+  const int tid = threadIdx.x;
+  constexpr int FA_PAIRS = FA_HD / 2;
+  for (int i = tid; i < 16 * FA_PAIRS; i += 32) {
+    const int r = i / FA_PAIRS;
+    const int pr = i - r * FA_PAIRS;
+    const int gr = row0 + r;
+    float y0 = 0.f, y1 = 0.f;
+    if (gr < max_rows) {
+      const float* src = gmem + (i64)gr * stride + pr * 2;
+      const float x0 = src[0], x1 = src[1];
+      float sn, cs;
+      sincosf((float)(gr + pos0) * invf_s[pr], &sn, &cs);
+      y0 = x0 * cs - x1 * sn;
+      y1 = x0 * sn + x1 * cs;
+    }
+    smem[r][pr * 2] = y0;
+    smem[r][pr * 2 + 1] = y1;
+  }
+}
+
+template <int FA_HD, bool FA_ROPE>
 FI void fa_fwd_exact_body(const float* __restrict__ Q, const float* __restrict__ K,
                           const float* __restrict__ V, float* __restrict__ O,
-                          float* __restrict__ LSE, int S, int H, int Hkv, int G) {
+                          float* __restrict__ LSE, int S, int H, int Hkv, int G,
+                          int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 4;
   constexpr int FA_DT = FA_HD / 8;
   __shared__ float Qs[16][FA_HD_PAD];
   __shared__ float Ks[16][FA_HD_PAD];
   __shared__ float Vs[16][FA_HD_PAD];
   __shared__ float Ps[16][20];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int q0 = blockIdx.x * 16;
   const int hi = blockIdx.y;
@@ -955,7 +1217,13 @@ FI void fa_fwd_exact_body(const float* __restrict__ Q, const float* __restrict__
   const float* v_ptr = V + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
   float* o_ptr = O + (i64)bi * S * q_stride + (i64)hi * FA_HD;
 
-  fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, 32>(invf_s, invf_g, lbase);
+    __syncwarp();
+    fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+  } else {
+    fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+  }
   float o_acc[FA_DT][4];
 #pragma unroll
   for (int dt = 0; dt < FA_DT; ++dt) {
@@ -969,7 +1237,11 @@ FI void fa_fwd_exact_body(const float* __restrict__ Q, const float* __restrict__
   const int q_max = min(S - 1, q0 + 15);
 
   for (int k0 = 0; k0 <= q_max; k0 += 16) {
-    fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+    if (FA_ROPE) {
+      fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+    } else {
+      fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+    }
     fa_load_f32_16<FA_HD, FA_HD_PAD>(Vs, v_ptr, k0, S, kv_stride);
     __syncwarp();
 
@@ -1057,11 +1329,12 @@ FI void fa_fwd_exact_body(const float* __restrict__ Q, const float* __restrict__
   }
 }
 
-template <int FA_HD>
+template <int FA_HD, bool FA_ROPE>
 FI void fa_bwd_dq_exact_body(const float* __restrict__ Q, const float* __restrict__ K,
                              const float* __restrict__ V, const float* __restrict__ dO,
                              const float* __restrict__ LSE, const float* __restrict__ D,
-                             float* __restrict__ dQ, int S, int H, int Hkv, int G, int acc) {
+                             float* __restrict__ dQ, int S, int H, int Hkv, int G, int acc,
+                             int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 4;
   constexpr int FA_DT = FA_HD / 8;
   __shared__ float Qs[16][FA_HD_PAD];
@@ -1069,6 +1342,7 @@ FI void fa_bwd_dq_exact_body(const float* __restrict__ Q, const float* __restric
   __shared__ float Ks[16][FA_HD_PAD];
   __shared__ float Vs[16][FA_HD_PAD];
   __shared__ float DSs[16][20];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int q0 = blockIdx.x * 16;
   const int hi = blockIdx.y;
@@ -1086,7 +1360,13 @@ FI void fa_bwd_dq_exact_body(const float* __restrict__ Q, const float* __restric
   float* dq_ptr = dQ + (i64)bi * S * q_stride + (i64)hi * FA_HD;
   const i64 lse_off = (i64)(bi * H + hi) * S;
 
-  fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, 32>(invf_s, invf_g, lbase);
+    __syncwarp();
+    fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+  } else {
+    fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+  }
   fa_load_f32_16<FA_HD, FA_HD_PAD>(dOs, do_ptr, q0, S, q_stride);
   const int gq0 = q0 + g, gq1 = gq0 + 8;
   const float lse0 = (gq0 < S) ? LSE[lse_off + gq0] : 0.f;
@@ -1103,7 +1383,11 @@ FI void fa_bwd_dq_exact_body(const float* __restrict__ Q, const float* __restric
   }
 
   for (int k0 = 0; k0 <= q_max; k0 += 16) {
-    fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+    if (FA_ROPE) {
+      fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+    } else {
+      fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+    }
     fa_load_f32_16<FA_HD, FA_HD_PAD>(Vs, v_ptr, k0, S, kv_stride);
     __syncwarp();
     float s_acc[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
@@ -1150,24 +1434,27 @@ FI void fa_bwd_dq_exact_body(const float* __restrict__ Q, const float* __restric
     if (gq0 < S) {
       float2* dst = reinterpret_cast<float2*>(dq_ptr + (i64)gq0 * q_stride + d);
       float2 v0 = {dq_acc[dt][0] * scale, dq_acc[dt][1] * scale};
+      if (FA_ROPE) v0 = fa_unrope_pair(v0, gq0 + pos0, invf_s[d >> 1]);
       if (acc) { float2 old = *dst; v0.x += old.x; v0.y += old.y; }
       *dst = v0;
     }
     if (gq1 < S) {
       float2* dst = reinterpret_cast<float2*>(dq_ptr + (i64)gq1 * q_stride + d);
       float2 v1 = {dq_acc[dt][2] * scale, dq_acc[dt][3] * scale};
+      if (FA_ROPE) v1 = fa_unrope_pair(v1, gq1 + pos0, invf_s[d >> 1]);
       if (acc) { float2 old = *dst; v1.x += old.x; v1.y += old.y; }
       *dst = v1;
     }
   }
 }
 
-template <int FA_HD>
+template <int FA_HD, bool FA_ROPE>
 FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restrict__ K,
                               const float* __restrict__ V, const float* __restrict__ dO,
                               const float* __restrict__ LSE, const float* __restrict__ D,
                               float* __restrict__ dK, float* __restrict__ dV,
-                              int S, int H, int Hkv, int G, int acc_k, int acc_v, int do_k, int do_v) {
+                              int S, int H, int Hkv, int G, int acc_k, int acc_v, int do_k, int do_v,
+                              int pos0, float lbase, const float* __restrict__ invf_g) {
   constexpr int FA_HD_PAD = FA_HD + 4;
   constexpr int FA_DT = FA_HD / 8;
   __shared__ float Ks[16][FA_HD_PAD];
@@ -1178,6 +1465,7 @@ FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restri
   __shared__ float DSs[16][20];
   __shared__ float lse_s[16];
   __shared__ float d_s[16];
+  __shared__ float invf_s[FA_ROPE ? (FA_HD / 2) : 1];
 
   const int k0 = blockIdx.x * 16;
   const int hki = blockIdx.y;
@@ -1190,7 +1478,13 @@ FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restri
   const float* k_ptr = K + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
   const float* v_ptr = V + (i64)bi * S * kv_stride + (i64)hki * FA_HD;
 
-  fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+  if (FA_ROPE) {
+    fa_init_invf<FA_HD, 32>(invf_s, invf_g, lbase);
+    __syncwarp();
+    fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride, pos0, invf_s);
+  } else {
+    fa_load_f32_16<FA_HD, FA_HD_PAD>(Ks, k_ptr, k0, S, kv_stride);
+  }
   fa_load_f32_16<FA_HD, FA_HD_PAD>(Vs, v_ptr, k0, S, kv_stride);
 
   float dk_acc[FA_DT][4];
@@ -1211,7 +1505,11 @@ FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restri
     const float* d_ptr = D + (i64)(bi * H + hi) * S;
 
     for (int q0 = k0; q0 < S; q0 += 16) {
-      fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+      if (FA_ROPE) {
+        fa_load_f32_16_rope<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride, pos0, invf_s);
+      } else {
+        fa_load_f32_16<FA_HD, FA_HD_PAD>(Qs, q_ptr, q0, S, q_stride);
+      }
       fa_load_f32_16<FA_HD, FA_HD_PAD>(dOs, do_ptr, q0, S, q_stride);
       if (lane < 16) {
         const int gq = q0 + lane;
@@ -1303,12 +1601,14 @@ FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restri
       if (gk0 < S) {
         float2* dst = reinterpret_cast<float2*>(dk_ptr + (i64)gk0 * kv_stride + d);
         float2 v0 = {dk_acc[dt][0] * scale, dk_acc[dt][1] * scale};
+        if (FA_ROPE) v0 = fa_unrope_pair(v0, gk0 + pos0, invf_s[d >> 1]);
         if (acc_k) { float2 old = *dst; v0.x += old.x; v0.y += old.y; }
         *dst = v0;
       }
       if (gk1 < S) {
         float2* dst = reinterpret_cast<float2*>(dk_ptr + (i64)gk1 * kv_stride + d);
         float2 v1 = {dk_acc[dt][2] * scale, dk_acc[dt][3] * scale};
+        if (FA_ROPE) v1 = fa_unrope_pair(v1, gk1 + pos0, invf_s[d >> 1]);
         if (acc_k) { float2 old = *dst; v1.x += old.x; v1.y += old.y; }
         *dst = v1;
       }
@@ -1320,19 +1620,39 @@ FI void fa_bwd_dkv_exact_body(const float* __restrict__ Q, const float* __restri
   extern "C" __global__ void __launch_bounds__(32)                                                          \
       k_flash_fwd_x##hd(const float* Q, const float* K, const float* V, float* O, float* LSE, int S,        \
                         int H, int Hkv, int G) {                                                            \
-    fa_fwd_exact_body<hd>(Q, K, V, O, LSE, S, H, Hkv, G);                                                   \
+    fa_fwd_exact_body<hd, false>(Q, K, V, O, LSE, S, H, Hkv, G, 0, 0.f, nullptr);                           \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(32)                                                          \
+      k_flash_fwd_xr##hd(const float* Q, const float* K, const float* V, float* O, float* LSE, int S,       \
+                         int H, int Hkv, int G, int pos0, float lbase, const float* invf) {                 \
+    fa_fwd_exact_body<hd, true>(Q, K, V, O, LSE, S, H, Hkv, G, pos0, lbase, invf);                          \
   }                                                                                                         \
   extern "C" __global__ void __launch_bounds__(32)                                                          \
       k_flash_bwd_dq_x##hd(const float* Q, const float* K, const float* V, const float* dO,                 \
                            const float* LSE, const float* D, float* dQ, int S, int H, int Hkv, int G,       \
                            int acc) {                                                                       \
-    fa_bwd_dq_exact_body<hd>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc);                                   \
+    fa_bwd_dq_exact_body<hd, false>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc, 0, 0.f, nullptr);           \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(32)                                                          \
+      k_flash_bwd_dq_xr##hd(const float* Q, const float* K, const float* V, const float* dO,                \
+                            const float* LSE, const float* D, float* dQ, int S, int H, int Hkv, int G,      \
+                            int acc, int pos0, float lbase, const float* invf) {                            \
+    fa_bwd_dq_exact_body<hd, true>(Q, K, V, dO, LSE, D, dQ, S, H, Hkv, G, acc, pos0, lbase, invf);          \
   }                                                                                                         \
   extern "C" __global__ void __launch_bounds__(32)                                                          \
       k_flash_bwd_dkv_x##hd(const float* Q, const float* K, const float* V, const float* dO,                \
                             const float* LSE, const float* D, float* dK, float* dV, int S, int H, int Hkv,  \
                             int G, int acc_k, int acc_v, int do_k, int do_v) {                              \
-    fa_bwd_dkv_exact_body<hd>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v);         \
+    fa_bwd_dkv_exact_body<hd, false>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v,   \
+                                     0, 0.f, nullptr);                                                      \
+  }                                                                                                         \
+  extern "C" __global__ void __launch_bounds__(32)                                                          \
+      k_flash_bwd_dkv_xr##hd(const float* Q, const float* K, const float* V, const float* dO,               \
+                             const float* LSE, const float* D, float* dK, float* dV, int S, int H, int Hkv, \
+                             int G, int acc_k, int acc_v, int do_k, int do_v, int pos0, float lbase,        \
+                             const float* invf) {                                                           \
+    fa_bwd_dkv_exact_body<hd, true>(Q, K, V, dO, LSE, D, dK, dV, S, H, Hkv, G, acc_k, acc_v, do_k, do_v,    \
+                                    pos0, lbase, invf);                                                     \
   }
 
 FA_EXACT_ENTRY(16)

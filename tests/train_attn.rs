@@ -410,7 +410,7 @@ fn train_attn_matches_f64_reference() {
                     let rope = flash::RopeArgs { pos0, lbase, invf: invf_buf.as_ref().map_or(0, |x| x.ptr) };
 
                     for &(bf16, pname, tol) in &precisions {
-                        let (o_buf, lse_buf) = flash::forward_rope(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true, bf16, rope).unwrap();
+                        let (o_buf, lse_buf, cs_tab) = flash::forward_rope(dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, b, s, h, hkv, hd, true, bf16, rope).unwrap();
                         let lse = lse_buf.unwrap();
                         let go = dev.alloc(hq.len()).unwrap();
                         let gk = dev.alloc(hk.len()).unwrap();
@@ -418,7 +418,7 @@ fn train_attn_matches_f64_reference() {
                         flash::backward_rope(
                             dev, dq_buf.ptr, dk_buf.ptr, dv_buf.ptr, o_buf.ptr, lse.ptr, ddo_buf.ptr,
                             Some((go.ptr, false)), Some((gk.ptr, false)), Some((gv.ptr, false)),
-                            b, s, h, hkv, hd, bf16, rope,
+                            b, s, h, hkv, hd, bf16, cs_tab.ptr,
                         ).unwrap();
                         let eo = rel_err(&o_buf.read().unwrap(), &r_rot.o, 1e-6);
                         let eq = rel_err(&go.read().unwrap(), &want_dq, dq_floor);

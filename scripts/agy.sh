@@ -35,8 +35,10 @@ if [ -n "$prompt_file" ]; then prompt=$(cat "$prompt_file"); else prompt=${1:-};
 [ -n "$prompt" ] || usage
 
 # Rules match command prefixes word by word: "command(cargo test)" allows any
-# "cargo test ...".  Globs such as "command(cargo *)" do NOT match.
-READ_ONLY='"command(git status)","command(git diff)","command(git log)","command(git show)"'
+# "cargo test ...".  Globs such as "command(cargo *)" do NOT match.  In print mode a
+# denied command cancels the whole run, so the usual read-only tools are allowed.
+READ_ONLY='"command(git status)","command(git diff)","command(git log)","command(git show)","command(git grep)","command(git ls-files)"'
+READ_ONLY="$READ_ONLY"',"command(ls)","command(cat)","command(head)","command(tail)","command(wc)","command(grep)","command(rg)","command(pwd)","command(nvidia-smi)"'
 ALLOW="$READ_ONLY"',"command(cargo build)","command(cargo check)","command(cargo test)"'
 [ -n "${AGY_ALLOW:-}" ] && ALLOW="$ALLOW,$AGY_ALLOW"
 

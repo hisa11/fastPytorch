@@ -384,7 +384,13 @@ fn gradcheck() -> Result<(), String> {
     println!(
         "worst relative error {worst:.2e}: {} (tolerance {tol:.0e}, {} GEMMs)",
         if worst < tol { "PASS" } else { "FAIL" },
-        if exact { "3xTF32 (fp32-accurate)" } else { "TF32" }
+        if exact {
+            "3xTF32 (fp32-accurate)"
+        } else if dev.gemm_is_bf16() {
+            "bf16 (FPT_GEMM=bf16; finite differences of a bf16 forward are noisy)"
+        } else {
+            "TF32"
+        }
     );
     Ok(())
 }
@@ -393,6 +399,9 @@ fn train(args: &[String], pos: &[String]) -> Result<(), String> {
     let (dp, out) = (pos.first().ok_or("usage: fpt-train train <data.bin> <out.fptm>")?, pos.get(1).ok_or("out")?);
     let (vocab, toks) = read_data(dp)?;
     let dev = Dev::new()?;
+    // bf16 tensor-core GEMMs unless FPT_GEMM=tf32 or --exact pins the precision
+    dev.set_gemm_bf16(true);
+    eprintln!("gemm: {}", if dev.gemm_is_bf16() { "bf16" } else { "tf32" });
     let seq: usize = optn(args, "--seq", 256);
     let mut m = if let Some(r) = opt(args, "--resume") {
         Model::load(dev, r)?

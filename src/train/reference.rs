@@ -94,7 +94,8 @@ pub fn loss(c: &Cfg, p: &[Vec<f64>], win: &[u32], b: usize, s: usize) -> f64 {
         let mut act = vec![0.0; n * f];
         for r in 0..n {
             for j in 0..f {
-                let (g, u) = (gu[r * 2 * f + j], gu[r * 2 * f + f + j]);
+                // W_gu rows are (gate, up) pairs, as in `Tape::ffn`
+                let (g, u) = (gu[r * 2 * f + 2 * j], gu[r * 2 * f + 2 * j + 1]);
                 act[r * f + j] = g / (1.0 + (-g).exp()) * u;
             }
         }

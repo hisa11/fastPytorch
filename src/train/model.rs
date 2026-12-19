@@ -146,6 +146,20 @@ pub fn adam_step(dev: &'static Dev, params: &[Param], g: &Grads, opt: &AdamW, lr
     Ok(())
 }
 
+/// The rows of W_gu (k columns each) from [gate rows | up rows] to (gate, up) row
+/// pairs, the layout `Tape::ffn` computes with (`to_pairs`), or back.
+fn gu_pairs(x: &[f32], k: usize, to_pairs: bool) -> Vec<f32> {
+    let f = x.len() / k / 2;
+    let mut y = vec![0.0; x.len()];
+    for j in 0..f {
+        for (half, pair) in [(j, 2 * j), (f + j, 2 * j + 1)] {
+            let (src, dst) = if to_pairs { (half, pair) } else { (pair, half) };
+            y[dst * k..(dst + 1) * k].copy_from_slice(&x[src * k..(src + 1) * k]);
+        }
+    }
+    y
+}
+
 impl Model {
     fn shapes(c: &Cfg) -> Vec<(String, usize, usize, bool)> {
         let (d, nq, nkv) = (c.d, c.n_head * c.hd, c.n_kv * c.hd);
@@ -171,6 +185,7 @@ impl Model {
     fn from_data(dev: &'static Dev, cfg: Cfg, data: Vec<Vec<f32>>) -> R<Model> {
         let mut params = Vec::new();
         for ((name, r, k, decay), x) in Self::shapes(&cfg).into_iter().zip(data) {
+            let x = if name.ends_with(".wgu") { gu_pairs(&x, k, true) } else { x };
             let t = Tensor::new(dev.upload(&x)?, r, k, true);
             params.push(Param::new(dev, &name, t, decay)?);
         }
@@ -221,9 +236,7 @@ impl Model {
             let a = tp.attn_rope(&q, &k, &v, b, s, c.n_head, c.n_kv, c.hd, 0, c.rope_base, None)?;
             let o = tp.linear(&a, self.p(l, "wo"))?;
             let (x1, h1) = tp.add_rms(&x, &o, self.p(l, "ffn_norm"), c.eps)?;
-            let gu = tp.linear(&h1, self.p(l, "wgu"))?;
-            let f = tp.swiglu(&gu)?;
-            let o = tp.linear(&f, self.p(l, "wdn"))?;
+            let o = tp.ffn(&h1, self.p(l, "wgu"), self.p(l, "wdn"))?;
             let next_g = if l + 1 < c.n_layer { self.p(l + 1, "attn_norm") } else { &self.params.last().unwrap().t };
             let (x2, h2) = tp.add_rms(&x1, &o, next_g, c.eps)?;
             x = x2;
@@ -300,6 +313,7 @@ impl Model {
         f.write_all(h.as_bytes()).map_err(|e| e.to_string())?;
         for p in &self.params {
             let x = p.t.read()?;
+            let x = if p.name.ends_with(".wgu") { gu_pairs(&x, p.t.cols, false) } else { x };
             f.write_all(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
         }
         f.flush().map_err(|e| e.to_string())
@@ -367,7 +381,7 @@ impl Model {
             w.tensor(&b("attn_v"), &get(self.p(l, "wv"))?, c.n_kv * c.hd, c.d, true);
             w.tensor(&b("attn_output"), &get(self.p(l, "wo"))?, c.d, c.n_head * c.hd, true);
             w.tensor(&b("ffn_norm"), &get(self.p(l, "ffn_norm"))?, 1, c.d, false);
-            let gu = get(self.p(l, "wgu"))?;
+            let gu = gu_pairs(&get(self.p(l, "wgu"))?, c.d, false);
             let half = c.ffn * c.d;
             w.tensor(&b("ffn_gate"), &gu[..half], c.ffn, c.d, true);
             w.tensor(&b("ffn_up"), &gu[half..], c.ffn, c.d, true);

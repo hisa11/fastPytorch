@@ -101,6 +101,9 @@ enum Op {
     Attn { state: AttnState, b: usize, s: usize, h: usize, hkv: usize, hd: usize },
     /// ins [h]
     Swiglu { il: bool },
+    /// ins [x, w_gu, w_dn]: silu(gate) up of x w_gu^T ((gate, up) column pairs), times
+    /// w_dn^T; gu = x w_gu^T and act = its SwiGLU are kept for the backward
+    Ffn { gu: Buf, act: Buf },
     /// ins [x]: blocks of b columns through the orthonormal Walsh-Hadamard transform
     Fwht { b: usize },
     /// ins [x, scales]: x W^T of a codebook matrix with trainable scales
@@ -326,6 +329,28 @@ impl Tape {
         Ok(self.push(Op::Swiglu { il }, &[hgu], y, n, f))
     }
 
+    /// The SwiGLU feed-forward block: silu(gate) up of x W_gu^T, times W_dn^T.  The
+    /// rows of W_gu are (gate, up) pairs (row 2j is gate j, row 2j + 1 up j).  With bf16
+    /// GEMMs the SwiGLU runs in the epilogue of the W_gu GEMM, and its backward in the
+    /// epilogue of the GEMM that makes its input gradient (`Dev::gemm_swiglu`,
+    /// `Dev::gemm_dswiglu`), so neither gu nor d(act) makes an extra trip to memory.
+    pub fn ffn(&mut self, x: &Tensor, wgu: &Tensor, wdn: &Tensor) -> R<Tensor> {
+        let (n, d, f2, o) = (x.rows, x.cols, wgu.rows, wdn.rows);
+        let f = f2 / 2;
+        assert!(wgu.cols == d && f2 % 2 == 0 && wdn.cols == f, "ffn: shapes");
+        let dev = self.dev;
+        let gu = dev.alloc(n * f2)?;
+        let act = dev.alloc(n * f)?;
+        let (xg, wg, gg) = (Gm::new(x.ptr(), d, true), Gm::new(wgu.ptr(), d, true), Gm::new(gu.ptr, f2, true));
+        if !dev.gemm_swiglu(n, f2, d, xg, wg, gg, act.ptr, f)? {
+            dev.gemm(n, f2, d, xg, wg, gg, 1.0, 0.0, Batch::ONE)?;
+            dev.launch("k_swiglu", Dev::grid1(n * f), 256, &[A::P(gu.ptr), A::P(act.ptr), A::I(n as i32), A::I(f as i32), A::I(1)])?;
+        }
+        let y = dev.alloc(n * o)?;
+        dev.gemm(n, o, f, Gm::new(act.ptr, f, true), Gm::new(wdn.ptr(), f, true), Gm::new(y.ptr, o, true), 1.0, 0.0, Batch::ONE)?;
+        Ok(self.push(Op::Ffn { gu, act }, &[x, wgu, wdn], y, n, o))
+    }
+
     /// Orthonormal Walsh-Hadamard transform of each block of b columns.
     pub fn fwht(&mut self, x: &Tensor, b: usize) -> R<Tensor> {
         assert!(b.is_power_of_two() && b <= 4096 && x.cols % b == 0);
@@ -523,6 +548,41 @@ impl Tape {
                                 let (pk, acc) = gr.slot(dev, k, false)?;
                                 group_sum(dev, dkt.ptr, pk, n, hkv, g, hd, acc)?;
                             }
+                        }
+                    }
+                }
+                Op::Ffn { gu, act } => {
+                    let (x, wgu, wdn) = (&ins[0], &ins[1], &ins[2]);
+                    let (n, d, f2, o) = (x.rows, x.cols, wgu.rows, wdn.rows);
+                    let f = f2 / 2;
+                    if wdn.rg {
+                        let (p, acc) = gr.slot(dev, wdn, false)?;
+                        let beta = if acc { 1.0 } else { 0.0 };
+                        dev.gemm(o, f, n, Gm::new(dy.ptr, o, false), Gm::new(act.ptr, f, false), Gm::new(p, f, true), 1.0, beta, Batch::ONE)?;
+                    }
+                    if x.rg || wgu.rg {
+                        // d(gate, up) from dy W_dn, fused or through dF and k_swiglu_bwd
+                        let dgu = dev.alloc(n * f2)?;
+                        let (dyg, wdg) = (Gm::new(dy.ptr, o, true), Gm::new(wdn.ptr(), f, false));
+                        if !dev.gemm_dswiglu(n, f, o, dyg, wdg, Gm::new(dgu.ptr, f2, true), gu.ptr, f2, 0.0)? {
+                            let df = dev.alloc(n * f)?;
+                            dev.gemm(n, f, o, dyg, wdg, Gm::new(df.ptr, f, true), 1.0, 0.0, Batch::ONE)?;
+                            dev.launch(
+                                "k_swiglu_bwd",
+                                Dev::grid1(n * f),
+                                256,
+                                &[A::P(gu.ptr), A::P(df.ptr), A::P(dgu.ptr), A::I(n as i32), A::I(f as i32), A::I(0), A::I(1)],
+                            )?;
+                        }
+                        if x.rg {
+                            let (p, acc) = gr.slot(dev, x, false)?;
+                            let beta = if acc { 1.0 } else { 0.0 };
+                            dev.gemm(n, d, f2, Gm::new(dgu.ptr, f2, true), Gm::new(wgu.ptr(), d, false), Gm::new(p, d, true), 1.0, beta, Batch::ONE)?;
+                        }
+                        if wgu.rg {
+                            let (p, acc) = gr.slot(dev, wgu, false)?;
+                            let beta = if acc { 1.0 } else { 0.0 };
+                            dev.gemm(f2, d, n, Gm::new(dgu.ptr, f2, false), Gm::new(x.ptr(), d, false), Gm::new(p, d, true), 1.0, beta, Batch::ONE)?;
                         }
                     }
                 }

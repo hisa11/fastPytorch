@@ -13,4 +13,5 @@ pub mod lora;
 pub mod qft;
 pub mod model;
 pub mod norm;
+pub mod qkl;
 pub mod reference;

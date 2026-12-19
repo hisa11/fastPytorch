@@ -775,4 +775,97 @@ extern "C" __global__ void k_adamw(float* p, const float* g, float* m, float* v,
     p[i] -= lr * ((mi / bc1) / (sqrtf(vi / bc2) + eps) + wd * p[i]);
   }
 }
+
+// ---------------------------------------------------------------- packed codes & top-k KL
+// Unpack flat little-endian bit-packed codebook indices (bits in {2, 3, 4},
+// per = 32 / bits codes per u32 word, code i at bit offset (i % per) * bits) to u8.
+extern "C" __global__ void k_unpack_codes(const unsigned* __restrict__ packed, unsigned char* __restrict__ out,
+                                          u64 n, int bits) {
+  if (bits == 2) {
+    for (u64 i = blockIdx.x * (u64)blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x)
+      out[i] = (unsigned char)((packed[i >> 4] >> ((int)(i & 15) << 1)) & 3u);
+  } else if (bits == 4) {
+    for (u64 i = blockIdx.x * (u64)blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x)
+      out[i] = (unsigned char)((packed[i >> 3] >> ((int)(i & 7) << 2)) & 15u);
+  } else {
+    constexpr u64 PER = 10;
+    for (u64 i = blockIdx.x * (u64)blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) {
+      const u64 w = i / PER;
+      out[i] = (unsigned char)((packed[w] >> ((int)(i - w * PER) * 3)) & 7u);
+    }
+  }
+}
+
+// KL(teacher || student) per row against a teacher's top-K ids (ascending, distinct)
+// plus the rest mass as one outcome.  One block per row; logits x are overwritten with
+// w * dKL/dx.  A row with idx[r*K] < 0 is masked (zero gradient, nothing added to loss).
+// The student's rest mass R is summed directly via a shared-memory bitmask (V <= 131072
+// bits = 16 KB, since Dev::launch passes 0 dynamic shared memory) to avoid cancellation
+// in 1 - sum q_topk when logits are peaked.
+extern "C" __global__ void k_kl_topk(float* x, const int* idx, const float* lp, const float* tail, float* loss,
+                                     int V, int K, float w) {
+  __shared__ unsigned mask[4096];
+  __shared__ float red[32];
+  const int r = blockIdx.x;
+  float* xr = x + (u64)r * V;
+  const int* ri = idx + (u64)r * K;
+  if (ri[0] < 0) {
+    for (int i = threadIdx.x; i < V; i += blockDim.x) xr[i] = 0.f;
+    return;
+  }
+  const float* rlp = lp + (u64)r * K;
+  const float rt = tail[r];
+  const int nwords = (V + 31) >> 5;
+  for (int i = threadIdx.x; i < nwords; i += blockDim.x) mask[i] = 0u;
+  __syncthreads();
+  for (int j = threadIdx.x; j < K; j += blockDim.x) {
+    const int id = ri[j];
+    atomicOr(mask + (id >> 5), 1u << (id & 31));
+  }
+  __syncthreads();
+
+  float mx = -3.0e38f;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) mx = fmaxf(mx, xr[i]);
+  mx = block_max(mx, red);
+
+  float s = 0.f, rsum = 0.f;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    const float e = expf(xr[i] - mx);
+    s += e;
+    if (!((mask[i >> 5] >> (i & 31)) & 1u)) rsum += e;
+  }
+  const float S = block_sum(s, red);
+  const float R = fmaxf(block_sum(rsum, red), 1e-37f);
+  const float log_S = logf(S);
+  const float inv_S = 1.f / S;
+
+  float p_top = 0.f, kl_top = 0.f;
+  for (int j = threadIdx.x; j < K; j += blockDim.x) {
+    const float lpj = rlp[j];
+    const float pj = expf(lpj);
+    p_top += pj;
+    kl_top += pj * (lpj - ((xr[ri[j]] - mx) - log_S));
+  }
+  p_top = block_sum(p_top, red);
+  kl_top = block_sum(kl_top, red);
+
+  const float p_rest = rt <= -1e29f ? 0.f : expf(rt);
+  const float P = p_top + p_rest;
+  if (threadIdx.x == 0) {
+    float kl = kl_top;
+    if (p_rest > 0.f) kl += p_rest * (rt - (logf(R) - log_S));
+    atomicAdd(loss, kl);
+    atomicAdd(loss + 1, 1.f);
+  }
+  __syncthreads();
+
+  const float c_rest = p_rest > 0.f ? p_rest / R : 0.f;
+  for (int i = threadIdx.x; i < V; i += blockDim.x) {
+    const float e = expf(xr[i] - mx);
+    const bool in_top = (mask[i >> 5] >> (i & 31)) & 1u;
+    xr[i] = in_top ? w * (P * (e * inv_S)) : w * (P * (e * inv_S) - c_rest * e);
+  }
+  __syncthreads();
+  for (int j = threadIdx.x; j < K; j += blockDim.x) xr[ri[j]] -= w * expf(rlp[j]);
+}
 "#;

@@ -449,6 +449,21 @@ $S_{max}$ = PyTorch 最良 ÷ $T_{floor}$、$T_{floor}$ = max(FLOPs ÷ ピーク
   - 原因は、注意行列の展開、要素ごとのカーネルを融合していないこと、bf16 の経路がないことです。
   - なお推論は PyTorch int4 に対して、生成 2.1〜2.3 倍、プロンプト処理 2.6 倍です。
 
+## Iteration 4 — 効率化・高速化（学習。Claude と Antigravity の相互レビューで実施）
+
+この段階から、Claude Code（Opus / Sonnet）と Google Antigravity（Gemini Helium）が分担して実装し、互いの変更をレビューしています。記録は [reviews/20261219-train-speed.md](reviews/20261219-train-speed.md) にあります。
+
+| 項目 | 前 | 後 |
+|---|---|---|
+| 29M の学習速度（100 ステップ） | 38,506 tok/s（PyTorch bf16 の 0.52 倍） | **74,959〜75,191 tok/s（1.02 倍）** |
+| GPU ピーク | 2.11 GB | 1.84 GB |
+| 2,000 ステップ後の検証 loss | 2.6091（TF32） | 2.6123（bf16。差 0.003） |
+
+- bf16 テンソルコア GEMM（Claude）: 38.5k → 61.8k tok/s。
+- flash attention（Antigravity）: attention の時間は 1/4.6 です。bf16 GEMM と合わせて 75.0k tok/s。
+- 新しいテスト: `tests/train_gemm.rs`（GEMM 84 ケース、split-K を含む）、`tests/train_attn.rs`（attention 128 ケース）。どちらも f64 参照と比べます。
+- 次は、要素ごとの処理の融合です（プロファイルの約 31%）。
+
 ---
 
 ## 再現手順

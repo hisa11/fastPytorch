@@ -90,17 +90,19 @@ impl<T> Vec<T> {
 
 | 実装 | 処理量 | 1 ステップ | GPU ピーク |
 |---|---|---|---|
-| fpt-train（TF32） | 38,510 tok/s | 106 ms | 2.11 GB |
+| fpt-train（TF32、展開版 attention。Iteration 3 の時点） | 38,510 tok/s | 106 ms | 2.11 GB |
+| **fpt-train（bf16 GEMM + flash attention、Iteration 4）** | **74,959〜75,191 tok/s** | 55 ms | 1.84 GB |
 | PyTorch 2.15（TF32、SDPA、fused AdamW） | 42,547 tok/s | 96 ms | 2.05 GB |
 | PyTorch 2.15（bf16 autocast） | 73,601 tok/s | 56 ms | 1.70 GB |
 
 - パラメータ数は両者で一致しています（29,368,832）。
-- 同じ精度（TF32）で、fpt は PyTorch の 0.91 倍です。bf16 の PyTorch に対しては 0.52 倍です。
-- 学習側はまだ正しさ優先の実装です。差の主な原因は次の 3 つです。
-  - 注意行列（S×S）をメモリに展開している
-  - 要素ごとのカーネルを融合していない
-  - bf16 の経路がない
-- 推論側で使った手法（融合、CUDA グラフ、形状に特化したカーネル）を学習側に入れるのは、次の高速化の段階で行います。
+- 現在の既定（bf16）は、PyTorch bf16 の 1.02 倍です。Iteration 3 の時点では 0.52 倍でした。
+- 精度: 同じデータで 2,000 ステップ学習した検証 loss は、bf16 + flash が 2.6123、TF32 + 展開版が 2.6091 です（差 0.003）。500・1,000・1,500 ステップの時点でも差は 0.02 以内です。
+- 速くした方法（詳細は [reviews/20261219-train-speed.md](reviews/20261219-train-speed.md)）:
+  - **bf16 テンソルコアの GEMM**（`k_hgemm_*`）: DRAM 上は fp32 のままにし、共有メモリへ置くときに bf16 へ丸めます（PyTorch の autocast と同じ精度）。タイルは 128×128×32 で、8 ワープ、2 段のパイプラインです。転置して読む行列には `ldmatrix.trans` を使います。出力タイルが少ないときは split-K で分割し、部分和は決定的な縮約で足し合わせます。
+  - **flash attention**（`src/train/flash.rs`、Antigravity が実装）: S×S の行列を書き出しません。因果マスクと GQA に対応し、逆伝播は FlashAttention-2 の方式で、dK/dV は決定的（atomic なし）です。attention の時間は 216.5 → 46.8 ms（12 ステップあたり）です。
+  - 精度は切り替えられます: `FPT_GEMM=tf32` で TF32 GEMM と 3xTF32 attention、`--exact` で 3xTF32 です。`gradcheck` は TF32 で動かします。
+- 結果は実行のたびにわずかに変わります（100 ステップの loss で ±0.006）。もとからあるカーネル（埋め込みの逆伝播、RMSNorm の重みの勾配、loss の集計）が atomicAdd を使っているためです。
 
 ## 4. 8B の LoRA 微調整
 

@@ -35,8 +35,10 @@ if [ -n "$prompt_file" ]; then prompt=$(cat "$prompt_file"); else prompt=${1:-};
 [ -n "$prompt" ] || usage
 
 # Rules match command prefixes word by word: "command(cargo test)" allows any
-# "cargo test ...".  Globs such as "command(cargo *)" do NOT match.
-READ_ONLY='"command(git status)","command(git diff)","command(git log)","command(git show)"'
+# "cargo test ...".  Globs such as "command(cargo *)" do NOT match.  In print mode a
+# denied command cancels the whole run, so the usual read-only tools are allowed.
+READ_ONLY='"command(git status)","command(git diff)","command(git log)","command(git show)","command(git grep)","command(git ls-files)"'
+READ_ONLY="$READ_ONLY"',"command(ls)","command(cat)","command(head)","command(tail)","command(wc)","command(grep)","command(rg)","command(pwd)","command(nvidia-smi)"'
 ALLOW="$READ_ONLY"',"command(cargo build)","command(cargo check)","command(cargo test)"'
 [ -n "${AGY_ALLOW:-}" ] && ALLOW="$ALLOW,$AGY_ALLOW"
 
@@ -48,6 +50,22 @@ case $mode in
   *) echo "agy.sh: -m must be plan or edit" >&2; exit 2 ;;
 esac
 args+=(--model "$model")
+
+# Every prompt starts with the command rules: in print mode one denied command ends the
+# run with nothing to show, and agents otherwise reach for pipes and "&&" chains.
+if [ "$mode" = plan ]; then rules=$READ_ONLY; else rules=$ALLOW; fi
+list=$(printf '%s' "$rules" | sed 's/"command(\([^)]*\))"/`\1`/g; s/,/, /g')
+preamble="【実行環境の制約（scripts/agy.sh が自動で付けています）】
+- 非対話モードです。許可されていないシェルコマンドを 1 つでも実行しようとすると、その時点で作業全体が打ち切られ、結果が何も残りません。
+- シェルで実行してよいのは、次の語で始まる単独のコマンドだけです: $list
+- パイプ（|）、&&、||、;、リダイレクト（>、<）、\$( )、cd、行頭の環境変数の代入は使わないでください（上の一覧に完全な形で書かれた行は除く）。1 回の実行は 1 コマンドだけにしてください。
+- ファイルを読む・探すときは、内蔵のファイル閲覧・検索ツールを優先してください。
+- ファイルを削除しないでください（削除にはユーザーの事前の許可が要ります）。"
+[ "$mode" = plan ] && preamble="$preamble
+- これは読み取り専用の作業です。ファイルを編集・作成しないでください。"
+prompt="$preamble
+
+$prompt"
 [ -n "$conv" ] && args+=(-r "$conv")
 echo "agy.sh: mode=$mode model=$model dir=$dir" >&2
 

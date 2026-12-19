@@ -216,6 +216,208 @@ GEMM_ENTRY(k_gemm_kqn, true, false, 1)
 GEMM_ENTRY(k_gemm_kw, true, true, 2)
 GEMM_ENTRY(k_gemm_kwn, true, false, 2)
 
+// ---------------------------------------------------------------- bf16 GEMM
+// The contract of gemm_body for fp32 operands (BQ = 0), computed on the bf16 tensor
+// cores (mma m16n8k16, fp32 accumulation).  The operands are rounded to bf16 (8-bit
+// mantissa, as PyTorch autocast does) when they are staged into shared memory; inputs,
+// outputs and accumulation stay fp32.  Block tile 128 x 128 x 32, 256 threads (8 warps
+// of 64 x 32), two shared-memory stages fed by a register prefetch (one barrier per
+// k step).  Split-K: blockIdx.z = batch item * ksplit + split; with ksplit > 1 (batch
+// of one only) split s sums k in [s kc, (s + 1) kc) into ws[s] (M x N) and
+// k_splitk_reduce adds the partial sums into C (deterministic, no atomics).
+// flags: 1 = A, 2 = B may be read as float4 (16-byte aligned rows and offsets).
+#ifndef HGEMM_MINB
+#define HGEMM_MINB 2  // resident blocks per SM the register budget is fitted to
+#endif
+#define HBM 128
+#define HBN 128
+#define HBK 32
+#define HLD (HBK + 8)   // [row][k] tiles: 80-byte rows, so ldmatrix is bank-conflict free
+#define HLDT (HBM + 8)  // [k][row] tiles: 272-byte rows (likewise)
+#define HTILE (HBM * HLD)  // bf16 per operand stage (the larger of the two layouts)
+typedef unsigned short bf16_t;
+FI unsigned pack_bf16(float lo, float hi) {
+  unsigned u;
+  asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(u) : "f"(hi), "f"(lo));
+  return u;
+}
+FI void mma_bf16(float (&c)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+FI void ldsm4(unsigned (&r)[4], const bf16_t* p) {
+  const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(s));
+}
+FI void ldsm4t(unsigned (&r)[4], const bf16_t* p) {
+  const unsigned s = (unsigned)__cvta_generic_to_shared(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(s));
+}
+// A 128 x 32 tile of an fp32 operand in registers (16 values per thread): rows r0.. (of
+// R), k0.. (below ke).  KC: X(row, k) = X[row ld + k], else X[k ld + row].  Shared
+// memory keeps the global orientation in bf16 (KC: [row][k], read with ldmatrix; else
+// [k][row], read with ldmatrix.trans), so every store is one 8-byte write.
+template <bool KC>
+struct Tile {
+  float v[4][4];
+  FI void load(const float* __restrict__ X, int ld, int r0, int R, int k0, int ke, bool vec) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int c = p * 256 + threadIdx.x;
+      const int row = KC ? c >> 3 : (c & 31) << 2, k = KC ? (c & 7) << 2 : c >> 5;
+      const int gr = r0 + row, gk = k0 + k;
+      if (KC) {
+        if (vec && gr < R && gk + 3 < ke) {
+          const float4 t = *(const float4*)(X + (i64)gr * ld + gk);
+          v[p][0] = t.x, v[p][1] = t.y, v[p][2] = t.z, v[p][3] = t.w;
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) v[p][e] = (gr < R && gk + e < ke) ? X[(i64)gr * ld + gk + e] : 0.f;
+        }
+      } else {
+        if (vec && gk < ke && gr + 3 < R) {
+          const float4 t = *(const float4*)(X + (i64)gk * ld + gr);
+          v[p][0] = t.x, v[p][1] = t.y, v[p][2] = t.z, v[p][3] = t.w;
+        } else {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) v[p][e] = (gr + e < R && gk < ke) ? X[(i64)gk * ld + gr + e] : 0.f;
+        }
+      }
+    }
+  }
+  FI void store(bf16_t* S) const {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int c = p * 256 + threadIdx.x;
+      const int row = KC ? c >> 3 : (c & 31) << 2, k = KC ? (c & 7) << 2 : c >> 5;
+      const uint2 u = make_uint2(pack_bf16(v[p][0], v[p][1]), pack_bf16(v[p][2], v[p][3]));
+      *(uint2*)(S + (KC ? row * HLD + k : k * HLDT + row)) = u;
+    }
+  }
+};
+template <bool AK, bool BK>
+FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int M, int N,
+                   int K, int lda, int ldb, int ldc, i64 a_so, i64 a_si, int a_div, i64 b_so, i64 b_si, int b_div,
+                   i64 c_so, i64 c_si, int zin, float alpha, float beta, int ksplit, int kc,
+                   float* __restrict__ ws, int flags) {
+  __shared__ __align__(16) bf16_t As[2][HTILE];
+  __shared__ __align__(16) bf16_t Bs[2][HTILE];
+  const int zz = blockIdx.z / ksplit, split = blockIdx.z - zz * ksplit;
+  const int zo = zz / zin, zi = zz - zo * zin;
+  A += zo * a_so + (i64)(zi / a_div) * a_si;
+  B += zo * b_so + (i64)(zi / b_div) * b_si;
+  C += zo * c_so + (i64)zi * c_si;
+  const int m0 = blockIdx.y * HBM, n0 = blockIdx.x * HBN;
+  const int kb = split * kc, ke = min(K, kb + kc);
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+  float acc[4][4][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
+  const bool va = flags & 1, vb = flags & 2;
+  Tile<AK> ta;
+  Tile<BK> tb;
+  ta.load(A, lda, m0, M, kb, ke, va);
+  tb.load(B, ldb, n0, N, kb, ke, vb);
+  ta.store(As[0]);
+  tb.store(Bs[0]);
+  __syncthreads();
+  int st = 0;
+  for (int k0 = kb; k0 < ke; k0 += HBK) {
+    const bool more = k0 + HBK < ke;
+    if (more) {
+      ta.load(A, lda, m0, M, k0 + HBK, ke, va);
+      tb.load(B, ldb, n0, N, k0 + HBK, ke, vb);
+    }
+    const bf16_t* as = As[st];
+    const bf16_t* bs = Bs[st];
+#pragma unroll
+    for (int kk = 0; kk < HBK; kk += 16) {
+      unsigned af[4][4], bfr[4][2];
+      // lane l addresses row l & 7 of 8 x 8 matrix l >> 3
+      const int mi = lane >> 3, mr = lane & 7;
+      // A fragments = matrices (m 0-7, k 0-7), (m 8-15, k 0-7), (m 0-7, k 8-15), (m 8-15, k 8-15)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (AK) ldsm4(af[i], as + (wm + i * 16 + (lane & 15)) * HLD + kk + ((lane >> 4) << 3));
+        else ldsm4t(af[i], as + (kk + ((mi >> 1) << 3) + mr) * HLDT + wm + i * 16 + ((mi & 1) << 3));
+      }
+      // B fragments of two n blocks = matrices (n 0-7, k 0-7), (n 0-7, k 8-15), (n 8-15, k 0-7), (n 8-15, k 8-15)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        unsigned r[4];
+        if (BK) ldsm4(r, bs + (wn + j * 16 + (lane & 7) + ((lane >> 4) << 3)) * HLD + kk + (((lane >> 3) & 1) << 3));
+        else ldsm4t(r, bs + (kk + ((mi & 1) << 3) + mr) * HLDT + wn + j * 16 + ((mi >> 1) << 3));
+        bfr[2 * j][0] = r[0], bfr[2 * j][1] = r[1], bfr[2 * j + 1][0] = r[2], bfr[2 * j + 1][1] = r[3];
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) mma_bf16(acc[i][j], af[i], bfr[j]);
+    }
+    if (more) {
+      ta.store(As[st ^ 1]);
+      tb.store(Bs[st ^ 1]);
+    }
+    __syncthreads();
+    st ^= 1;
+  }
+  const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = m0 + wm + i * 16 + g + h * 8, c = n0 + wn + j * 8 + 2 * t;
+        if (r >= M) continue;
+        const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+        if (ksplit > 1) {
+          float* p = ws + ((i64)split * M + r) * N + c;
+          if (c < N) p[0] = v0;
+          if (c + 1 < N) p[1] = v1;
+        } else {
+          float* p = C + (i64)r * ldc + c;
+          if (c < N) p[0] = beta == 0.f ? alpha * v0 : alpha * v0 + beta * p[0];
+          if (c + 1 < N) p[1] = beta == 0.f ? alpha * v1 : alpha * v1 + beta * p[1];
+        }
+      }
+}
+#define HGEMM_ENTRY(name, ak, bk)                                                                                  \
+  extern "C" __global__ void __launch_bounds__(256, HGEMM_MINB)                                                    \
+      name(const float* A, const float* B, float* C, int M, int N, int K, int lda, int ldb, int ldc, i64 a_so,     \
+           i64 a_si, int a_div, i64 b_so, i64 b_si, int b_div, i64 c_so, i64 c_si, int zin, float alpha,           \
+           float beta, int ksplit, int kc, float* ws, int flags) {                                                 \
+    hgemm_body<ak, bk>(A, B, C, M, N, K, lda, ldb, ldc, a_so, a_si, a_div, b_so, b_si, b_div, c_so, c_si, zin,     \
+                       alpha, beta, ksplit, kc, ws, flags);                                                        \
+  }
+HGEMM_ENTRY(k_hgemm_kk, true, true)
+HGEMM_ENTRY(k_hgemm_kn, true, false)
+HGEMM_ENTRY(k_hgemm_mk, false, true)
+HGEMM_ENTRY(k_hgemm_mn, false, false)
+// C = alpha (sum over the ks partial sums in ws) + beta C
+extern "C" __global__ void k_splitk_reduce(const float* ws, float* C, int M, int N, int ldc, int ks, float alpha,
+                                           float beta) {
+  const u64 mn = (u64)M * N;
+  for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < mn; i += (u64)gridDim.x * blockDim.x) {
+    float s = 0.f;
+    for (int q = 0; q < ks; ++q) s += ws[q * mn + i];
+    const u64 r = i / N, c = i - r * N;
+    float* p = C + r * ldc + c;
+    *p = beta == 0.f ? alpha * s : alpha * s + beta * *p;
+  }
+}
+
 // d scale[r][g] += sum over the group of dW[r][k] cb[code[r][k]] (one warp per (r, g))
 extern "C" __global__ void k_wq_dscale(const float* dw, const unsigned char* codes, const float* cb, float* ds, int rows,
                                        int k, int gs) {

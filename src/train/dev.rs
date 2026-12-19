@@ -19,6 +19,11 @@ pub struct Dev {
     pub reserved: Cell<usize>,
     /// FPT_PROFILE: per-key (launch count, total GPU seconds); None when profiling is off
     prof: Option<RefCell<HashMap<String, (u64, f64)>>>,
+    /// FPT_PROFILE: block size of each kernel launched (for the occupancy column)
+    prof_blocks: RefCell<HashMap<&'static str, u32>>,
+    /// fp32-operand GEMMs on the bf16 tensor cores (`k_hgemm_*`) instead of TF32; see
+    /// `set_gemm_bf16`
+    gemm_bf16: Cell<bool>,
 }
 
 /// A kernel argument.
@@ -69,7 +74,22 @@ impl Dev {
             peak: Cell::new(0),
             reserved: Cell::new(0),
             prof: std::env::var_os("FPT_PROFILE").map(|_| RefCell::new(HashMap::new())),
+            prof_blocks: RefCell::new(HashMap::new()),
+            gemm_bf16: Cell::new(std::env::var("FPT_GEMM").is_ok_and(|v| v == "bf16") && !exact),
         })))
+    }
+
+    /// Use the bf16 tensor-core GEMM for fp32 operands (`want`), unless the environment
+    /// pins the precision: FPT_GEMM=tf32|bf16, or FPT_GEMM_EXACT (3xTF32).  Frozen Q4_0
+    /// and codebook B operands always take the TF32 kernels.
+    pub fn set_gemm_bf16(&self, want: bool) {
+        let pinned = std::env::var("FPT_GEMM").ok();
+        let exact = std::env::var_os("FPT_GEMM_EXACT").is_some();
+        self.gemm_bf16.set(!exact && pinned.map_or(want, |v| v == "bf16"));
+    }
+
+    pub fn gemm_is_bf16(&self) -> bool {
+        self.gemm_bf16.get()
     }
 
     fn raw_alloc(&'static self, bytes: usize) -> Result<CUdeviceptr, String> {
@@ -162,7 +182,7 @@ impl Dev {
     /// `profile_report` prints the per-kernel table.  This serialises the launches, so the
     /// tok/s printed while profiling is not representative.
     /// `label` builds the profile key (default: the kernel name); it only runs when profiling.
-    fn launch_l<F: FnOnce() -> String>(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A], label: Option<F>) -> Result<(), String> {
+    pub fn launch_l<F: FnOnce() -> String>(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A], label: Option<F>) -> Result<(), String> {
         let Some(prof) = &self.prof else {
             return self.launch_raw(name, grid, block, args);
         };
@@ -171,6 +191,7 @@ impl Dev {
         self.launch_raw(name, grid, block, args)?;
         self.sync()?;
         let dt = t.elapsed().as_secs_f64();
+        self.prof_blocks.borrow_mut().insert(name, block);
         let key = match label {
             Some(l) => l(),
             None => name.to_string(),
@@ -195,6 +216,19 @@ impl Dev {
             eprintln!("{:>10.2} {:>5.1}% {:>8} {:>10.1}  {}", t * 1e3, 100.0 * t / total.max(1e-12), n, t * 1e6 / *n as f64, k);
         }
         eprintln!("total {:.2} ms over {} launches", total * 1e3, count);
+        // registers per thread and resident blocks per SM of each kernel
+        let cu = &self.gpu.cu;
+        let mut names: Vec<(&'static str, u32)> = self.prof_blocks.borrow().iter().map(|(k, v)| (*k, *v)).collect();
+        names.sort();
+        for (name, block) in names {
+            let Ok(f) = self.func(name) else { continue };
+            let (mut regs, mut occ) = (0, 0);
+            unsafe {
+                (cu.cuFuncGetAttribute)(&mut regs, cuda::CU_FUNC_ATTRIBUTE_NUM_REGS, f);
+                (cu.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut occ, f, block as i32, 0);
+            }
+            eprintln!("  {name}: {regs} regs/thread, {block} threads, {occ} blocks/SM");
+        }
     }
 
     fn launch_raw(&self, name: &'static str, grid: (u32, u32, u32), block: u32, args: &[A]) -> Result<(), String> {
@@ -242,26 +276,29 @@ impl Dev {
     }
 
     /// Batched GEMM C = alpha op(A) op(B) + beta C (see `Gm`).
-    pub fn gemm(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch) -> Result<(), String> {
+    pub fn gemm(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch) -> Result<(), String> {
         self.gemm_x(m, n, k, a, b, c, alpha, beta, batch, 0)
     }
 
     /// `gemm` with B a GGUF Q4_0 matrix W (b.ld = its columns): B(k, n) = W[n][k]
     /// when b.kc, else W[k][n].  A must be k-contiguous.
-    pub fn gemm_q4(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
+    pub fn gemm_q4(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
         assert!(a.kc, "gemm_q4: A must be k-contiguous");
         self.gemm_x(m, n, k, a, b, c, alpha, beta, Batch::ONE, 1)
     }
 
     /// `gemm` with B a codebook matrix W[r][c] = scales[r][c / gs] cb[codes[r][c]]
     /// (`ld` columns): B(k, n) = W[n][k] when `kc`, else W[k][n].
-    pub fn gemm_w(&self, m: usize, n: usize, k: usize, a: Gm, codes: u64, ld: usize, kc: bool, scales: u64, cb: u64, gs: usize, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
+    pub fn gemm_w(&'static self, m: usize, n: usize, k: usize, a: Gm, codes: u64, ld: usize, kc: bool, scales: u64, cb: u64, gs: usize, c: Gm, alpha: f32, beta: f32) -> Result<(), String> {
         assert!(a.kc, "gemm_w: A must be k-contiguous");
         let b = Gm { ptr: codes, ld, kc, so: scales as i64, si: cb as i64, div: gs };
         self.gemm_x(m, n, k, a, b, c, alpha, beta, Batch::ONE, 2)
     }
 
-    fn gemm_x(&self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch, bq: u8) -> Result<(), String> {
+    fn gemm_x(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch, bq: u8) -> Result<(), String> {
+        if bq == 0 && self.gemm_bf16.get() {
+            return self.hgemm(m, n, k, a, b, c, alpha, beta, batch);
+        }
         let name = match (a.kc, b.kc, bq) {
             (true, true, 0) => "k_gemm_kk",
             (true, false, 0) => "k_gemm_kn",
@@ -301,6 +338,71 @@ impl Dev {
             ],
             Some(|| format!("{name} m{m} n{n} k{k} z{z}")),
         )
+    }
+    /// The bf16 tensor-core GEMM (`k_hgemm_*`, 128 x 128 tiles).  When the output tiles
+    /// alone give fewer than two blocks per SM (weight gradients: small output, k = the
+    /// tokens), k is split and the partial sums are added by `k_splitk_reduce`.
+    fn hgemm(&'static self, m: usize, n: usize, k: usize, a: Gm, b: Gm, c: Gm, alpha: f32, beta: f32, batch: Batch) -> Result<(), String> {
+        let name = match (a.kc, b.kc) {
+            (true, true) => "k_hgemm_kk",
+            (true, false) => "k_hgemm_kn",
+            (false, true) => "k_hgemm_mk",
+            (false, false) => "k_hgemm_mn",
+        };
+        let z = batch.outer * batch.inner;
+        let tiles = m.div_ceil(128) * n.div_ceil(128);
+        let target = 2 * self.gpu.sms.max(1) as usize;
+        let (mut ks, mut kc) = (1, k.max(1));
+        if z == 1 && tiles < target && k >= 1024 {
+            ks = target.div_ceil(tiles).min(k / 256).max(1);
+            kc = k.div_ceil(ks).div_ceil(32) * 32;
+            ks = k.div_ceil(kc);
+        }
+        let ws = if ks > 1 { Some(self.alloc(ks * m * n)?) } else { None };
+        // float4 loads need 16-byte aligned rows and batch offsets
+        let vec = |g: &Gm| g.ptr % 16 == 0 && g.ld % 4 == 0 && g.so % 4 == 0 && g.si % 4 == 0;
+        let flags = vec(&a) as i32 | (vec(&b) as i32) << 1;
+        self.launch_l(
+            name,
+            (n.div_ceil(128) as u32, m.div_ceil(128) as u32, (z * ks) as u32),
+            256,
+            &[
+                A::P(a.ptr),
+                A::P(b.ptr),
+                A::P(c.ptr),
+                A::I(m as i32),
+                A::I(n as i32),
+                A::I(k as i32),
+                A::I(a.ld as i32),
+                A::I(b.ld as i32),
+                A::I(c.ld as i32),
+                A::L(a.so),
+                A::L(a.si),
+                A::I(a.div as i32),
+                A::L(b.so),
+                A::L(b.si),
+                A::I(b.div as i32),
+                A::L(c.so),
+                A::L(c.si),
+                A::I(batch.inner as i32),
+                A::F(alpha),
+                A::F(beta),
+                A::I(ks as i32),
+                A::I(kc as i32),
+                A::P(ws.as_ref().map_or(0, |w| w.ptr)),
+                A::I(flags),
+            ],
+            Some(|| format!("{name} m{m} n{n} k{k} z{z} s{ks}")),
+        )?;
+        if let Some(w) = &ws {
+            self.launch(
+                "k_splitk_reduce",
+                Self::grid1(m * n),
+                256,
+                &[A::P(w.ptr), A::P(c.ptr), A::I(m as i32), A::I(n as i32), A::I(c.ld as i32), A::I(ks as i32), A::F(alpha), A::F(beta)],
+            )?;
+        }
+        Ok(())
     }
 }
 

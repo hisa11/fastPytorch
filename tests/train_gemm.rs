@@ -27,7 +27,7 @@ struct Case {
     /// floats the A / B device pointer is advanced by (1 => misaligned for float4)
     a_pad: usize,
     b_pad: usize,
-    /// the case is meant to exercise split-K: assert the replicated rule splits
+    /// the case is meant to exercise split-K: assert that `Dev::split_k` splits it
     want_split: bool,
 }
 
@@ -354,7 +354,7 @@ fn train_gemm_matches_f64_reference() {
         if c.want_split {
             assert!(
                 split > 1,
-                "case '{}' is meant to cover split-K but the replicated Dev::hgemm rule gives split = 1 \
+                "case '{}' is meant to cover split-K but Dev::split_k gives split = 1 \
                  (sms = {sms}); the rule changed or the shape no longer splits",
                 c.name
             );

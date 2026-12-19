@@ -338,8 +338,6 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// GPU loss and gradients of a tiny random model against the f64 CPU reference
-/// (finite differences on a sample of entries of every parameter).
 /// Times the GEMM shapes of the 29M training run (b16 x s256, d512, ffn 1536, vocab
 /// 8192) in their layouts, so GEMM changes can be measured without a training run.
 /// FPT_GEMM=tf32 times the TF32 kernels instead of bf16.
@@ -405,6 +403,8 @@ fn gemm_name(dev: &Dev) -> &'static str {
     }
 }
 
+/// GPU loss and gradients of a tiny random model against the f64 CPU reference
+/// (finite differences on a sample of entries of every parameter).
 fn gradcheck() -> Result<(), String> {
     let dev = Dev::new()?;
     let cfg = Cfg { vocab: 96, d: 64, n_layer: 2, n_head: 4, n_kv: 2, hd: 16, ffn: 96, seq: 12, rope_base: 10000.0, eps: 1e-5 };

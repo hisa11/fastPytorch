@@ -421,7 +421,7 @@ impl Dev {
     /// smallest split count that is fastest, if that saves at least 25%.
     pub fn split_k(m: usize, n: usize, k: usize, z: usize, slots: usize) -> (usize, usize) {
         let tiles = m.div_ceil(128) * n.div_ceil(128);
-        if z != 1 || k < 1024 || tiles == 0 {
+        if z != 1 || k < 1024 || tiles == 0 || slots == 0 {
             return (1, k.max(1));
         }
         let cost = |ks: usize| (tiles * ks).div_ceil(slots) as f64 / ks as f64;

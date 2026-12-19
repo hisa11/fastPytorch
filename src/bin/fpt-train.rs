@@ -113,6 +113,7 @@ fn run() -> Result<(), String> {
     let pos = positional(&args);
     match cmd {
         "gradcheck" => gradcheck(),
+        "gemm-bench" => gemm_bench(&args),
         "bpe" => {
             let out = pos.first().ok_or("usage: fpt-train bpe <out.txt> <vocab> <paths..>")?;
             let vocab: usize = pos.get(1).and_then(|s| s.parse().ok()).ok_or("vocab size")?;
@@ -339,6 +340,71 @@ fn run() -> Result<(), String> {
 
 /// GPU loss and gradients of a tiny random model against the f64 CPU reference
 /// (finite differences on a sample of entries of every parameter).
+/// Times the GEMM shapes of the 29M training run (b16 x s256, d512, ffn 1536, vocab
+/// 8192) in their layouts, so GEMM changes can be measured without a training run.
+/// FPT_GEMM=tf32 times the TF32 kernels instead of bf16.
+fn gemm_bench(args: &[String]) -> Result<(), String> {
+    use fpt::train::dev::{Batch, Gm};
+    let dev = Dev::new()?;
+    dev.set_gemm_bf16(true);
+    let reps: usize = optn(args, "--reps", 10);
+    // (m, n, k, a k-contiguous, b k-contiguous)
+    let shapes: [(usize, usize, usize, bool, bool); 12] = [
+        (4096, 3072, 512, true, true),
+        (4096, 512, 3072, true, false),
+        (3072, 512, 4096, false, false),
+        (4096, 512, 1536, true, true),
+        (4096, 512, 512, true, true),
+        (4096, 1536, 512, true, false),
+        (512, 1536, 4096, false, false),
+        (4096, 8192, 512, true, true),
+        (4096, 512, 8192, true, false),
+        (8192, 512, 4096, false, false),
+        (512, 512, 4096, false, false),
+        (256, 512, 4096, false, false),
+    ];
+    let max = shapes.iter().map(|&(m, n, k, ..)| (m * k).max(n * k).max(m * n)).max().unwrap();
+    let mut rng = fpt::rng::Rng::new(1);
+    let (a, b, c) = (dev.upload(&rng.vec(max, 1.0))?, dev.upload(&rng.vec(max, 1.0))?, dev.alloc(max)?);
+    println!("gemm: {}", gemm_name(dev));
+    let mut total = 0.0;
+    for &(m, n, k, akc, bkc) in &shapes {
+        let ga = Gm::new(a.ptr, if akc { k } else { m }, akc);
+        let gb = Gm::new(b.ptr, if bkc { k } else { n }, bkc);
+        let gc = Gm::new(c.ptr, n, true);
+        for _ in 0..3 {
+            dev.gemm(m, n, k, ga, gb, gc, 1.0, 0.0, Batch::ONE)?;
+        }
+        // best of 5 trials: other GPU work (the other agent, tests) only ever adds time
+        let mut us = f64::INFINITY;
+        for _ in 0..5 {
+            dev.sync()?;
+            let t = Instant::now();
+            for _ in 0..reps {
+                dev.gemm(m, n, k, ga, gb, gc, 1.0, 0.0, Batch::ONE)?;
+            }
+            dev.sync()?;
+            us = us.min(t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+        }
+        total += us;
+        let lay = format!("{}{}", if akc { "k" } else { "m" }, if bkc { "k" } else { "n" });
+        println!("{lay} m{m:<5} n{n:<5} k{k:<5} {us:8.1} us {:6.2} TFLOPS", 2.0 * (m * n * k) as f64 / us * 1e-6);
+    }
+    println!("sum {total:.1} us");
+    Ok(())
+}
+
+/// The precision of the fp32-operand GEMMs (and of flash attention, which follows it).
+fn gemm_name(dev: &Dev) -> &'static str {
+    if dev.gemm_is_bf16() {
+        "bf16"
+    } else if std::env::var_os("FPT_GEMM_EXACT").is_some() {
+        "3xTF32"
+    } else {
+        "tf32"
+    }
+}
+
 fn gradcheck() -> Result<(), String> {
     let dev = Dev::new()?;
     let cfg = Cfg { vocab: 96, d: 64, n_layer: 2, n_head: 4, n_kv: 2, hd: 16, ffn: 96, seq: 12, rope_base: 10000.0, eps: 1e-5 };
@@ -401,7 +467,7 @@ fn train(args: &[String], pos: &[String]) -> Result<(), String> {
     let dev = Dev::new()?;
     // bf16 tensor-core GEMMs unless FPT_GEMM=tf32 or --exact pins the precision
     dev.set_gemm_bf16(true);
-    eprintln!("gemm: {}", if dev.gemm_is_bf16() { "bf16" } else { "tf32" });
+    eprintln!("gemm: {}", gemm_name(dev));
     let seq: usize = optn(args, "--seq", 256);
     let mut m = if let Some(r) = opt(args, "--resume") {
         Model::load(dev, r)?

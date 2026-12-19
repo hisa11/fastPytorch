@@ -1,7 +1,10 @@
 //! CUDA source of the training kernels (compiled once with NVRTC).
 //!
-//! All tensors are fp32 row-major matrices.  The GEMM computes on the tensor cores
-//! in TF32 (10-bit mantissa, fp32 accumulation), like PyTorch with `allow_tf32`.
+//! All tensors are fp32 row-major matrices.  Two GEMM families run on the tensor
+//! cores with fp32 accumulation: `k_gemm_*` in TF32 (10-bit mantissa, like PyTorch
+//! with `allow_tf32`; 3xTF32 with GEMM3X; also the frozen Q4_0 / codebook B operands)
+//! and `k_hgemm_*` in bf16 (8-bit mantissa, like PyTorch autocast; split-K partial
+//! sums added by `k_splitk_reduce`).  `Dev` picks one; see `Dev::set_gemm_bf16`.
 
 pub const SRC: &str = r#"
 typedef unsigned long long u64;
@@ -225,7 +228,9 @@ GEMM_ENTRY(k_gemm_kwn, true, false, 2)
 // k step).  Split-K: blockIdx.z = batch item * ksplit + split; with ksplit > 1 (batch
 // of one only) split s sums k in [s kc, (s + 1) kc) into ws[s] (M x N) and
 // k_splitk_reduce adds the partial sums into C (deterministic, no atomics).
-// flags: 1 = A, 2 = B may be read as float4 (16-byte aligned rows and offsets).
+// flags: 1 = A, 2 = B may be read as float4 (16-byte aligned rows and offsets; the
+// split boundaries kc are multiples of 32, so k offsets keep that alignment), 4 = C
+// may be written as float2 (8-byte aligned rows and offsets).
 #ifndef HGEMM_MINB
 #define HGEMM_MINB 2  // resident blocks per SM the register budget is fitted to
 #endif
@@ -235,6 +240,7 @@ GEMM_ENTRY(k_gemm_kwn, true, false, 2)
 #define HLD (HBK + 8)   // [row][k] tiles: 80-byte rows, so ldmatrix is bank-conflict free
 #define HLDT (HBM + 8)  // [k][row] tiles: 272-byte rows (likewise)
 #define HTILE (HBM * HLD)  // bf16 per operand stage (the larger of the two layouts)
+static_assert(HBM == HBN && HBM * HLD >= HBK * HLDT, "HLDT and HTILE assume square 128 x 128 tiles");
 typedef unsigned short bf16_t;
 FI unsigned pack_bf16(float lo, float hi) {
   unsigned u;
@@ -368,8 +374,8 @@ FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, flo
     if (more) {
       ta.store(As[st ^ 1]);
       tb.store(Bs[st ^ 1]);
+      __syncthreads();  // the last iteration needs none: the epilogue reads no shared memory
     }
-    __syncthreads();
     st ^= 1;
   }
   const int g = lane >> 2, t = lane & 3;
@@ -382,14 +388,28 @@ FI void hgemm_body(const float* __restrict__ A, const float* __restrict__ B, flo
         const int r = m0 + wm + i * 16 + g + h * 8, c = n0 + wn + j * 8 + 2 * t;
         if (r >= M) continue;
         const float v0 = acc[i][j][2 * h], v1 = acc[i][j][2 * h + 1];
+        // c is even, so a pair is 8-byte aligned when the row stride and base are (flags & 4
+        // for C; ws rows are N long)
         if (ksplit > 1) {
           float* p = ws + ((i64)split * M + r) * N + c;
-          if (c < N) p[0] = v0;
-          if (c + 1 < N) p[1] = v1;
+          if (c + 1 < N && !(N & 1)) *(float2*)p = make_float2(v0, v1);
+          else {
+            if (c < N) p[0] = v0;
+            if (c + 1 < N) p[1] = v1;
+          }
         } else {
           float* p = C + (i64)r * ldc + c;
-          if (c < N) p[0] = beta == 0.f ? alpha * v0 : alpha * v0 + beta * p[0];
-          if (c + 1 < N) p[1] = beta == 0.f ? alpha * v1 : alpha * v1 + beta * p[1];
+          if (c + 1 < N && (flags & 4)) {
+            float2 o = make_float2(alpha * v0, alpha * v1);
+            if (beta != 0.f) {
+              const float2 q = *(const float2*)p;
+              o.x += beta * q.x, o.y += beta * q.y;
+            }
+            *(float2*)p = o;
+          } else {
+            if (c < N) p[0] = beta == 0.f ? alpha * v0 : alpha * v0 + beta * p[0];
+            if (c + 1 < N) p[1] = beta == 0.f ? alpha * v1 : alpha * v1 + beta * p[1];
+          }
         }
       }
 }
@@ -405,16 +425,34 @@ HGEMM_ENTRY(k_hgemm_kk, true, true)
 HGEMM_ENTRY(k_hgemm_kn, true, false)
 HGEMM_ENTRY(k_hgemm_mk, false, true)
 HGEMM_ENTRY(k_hgemm_mn, false, false)
-// C = alpha (sum over the ks partial sums in ws) + beta C
-extern "C" __global__ void k_splitk_reduce(const float* ws, float* C, int M, int N, int ldc, int ks, float alpha,
-                                           float beta) {
-  const u64 mn = (u64)M * N;
-  for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < mn; i += (u64)gridDim.x * blockDim.x) {
+// C = alpha (sum over the ks partial sums in ws, each M x N) + beta C.  Block (row,
+// column chunk); v4: 4 columns per thread (N % 4 == 0, C rows 16-byte aligned).
+extern "C" __global__ void k_splitk_reduce(const float* __restrict__ ws, float* __restrict__ C, int M, int N,
+                                           int ldc, int ks, float alpha, float beta, int v4) {
+  const int r = blockIdx.x;
+  const i64 mn = (i64)M * N;
+  const float* w = ws + (i64)r * N;
+  float* c = C + (i64)r * ldc;
+  if (v4) {
+    const int j = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    if (j >= N) return;
+    float4 s = *(const float4*)(w + j);
+    for (int q = 1; q < ks; ++q) {
+      const float4 t = *(const float4*)(w + q * mn + j);
+      s.x += t.x, s.y += t.y, s.z += t.z, s.w += t.w;
+    }
+    float4 o = make_float4(alpha * s.x, alpha * s.y, alpha * s.z, alpha * s.w);
+    if (beta != 0.f) {
+      const float4 p = *(const float4*)(c + j);
+      o.x += beta * p.x, o.y += beta * p.y, o.z += beta * p.z, o.w += beta * p.w;
+    }
+    *(float4*)(c + j) = o;
+  } else {
+    const int j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (j >= N) return;
     float s = 0.f;
-    for (int q = 0; q < ks; ++q) s += ws[q * mn + i];
-    const u64 r = i / N, c = i - r * N;
-    float* p = C + r * ldc + c;
-    *p = beta == 0.f ? alpha * s : alpha * s + beta * *p;
+    for (int q = 0; q < ks; ++q) s += w[q * mn + j];
+    c[j] = beta == 0.f ? alpha * s : alpha * s + beta * c[j];
   }
 }
 

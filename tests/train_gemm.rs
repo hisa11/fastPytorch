@@ -24,6 +24,11 @@ struct Case {
     c_off: (usize, usize),
     alpha: f32,
     beta: f32,
+    /// floats the A / B device pointer is advanced by (1 => misaligned for float4)
+    a_pad: usize,
+    b_pad: usize,
+    /// the case is meant to exercise split-K: assert the replicated rule splits
+    want_split: bool,
 }
 
 impl Case {
@@ -44,7 +49,14 @@ impl Case {
             c_off: (0, 0),
             alpha: 1.0,
             beta: 0.0,
+            a_pad: 0,
+            b_pad: 0,
+            want_split: false,
         }
+    }
+    fn split(mut self) -> Case {
+        self.want_split = true;
+        self
     }
     fn ab(mut self, alpha: f32, beta: f32) -> Case {
         self.alpha = alpha;
@@ -77,7 +89,11 @@ fn buf_len(c: &Case, which: u8) -> usize {
             mx = mx.max(off(t, zo, zi));
         }
     }
-    mx + ext
+    mx + ext + match which {
+        0 => c.a_pad,
+        1 => c.b_pad,
+        _ => 0,
+    }
 }
 
 fn run_case(dev: &'static Dev, c: &Case, bf16: bool, rng_seed: u64) -> Result<f64, String> {
@@ -94,8 +110,8 @@ fn run_case(dev: &'static Dev, c: &Case, bf16: bool, rng_seed: u64) -> Result<f6
     let mut bg = vec![0f64; n * k];
     for zo in 0..c.batch.outer {
         for zi in 0..c.batch.inner {
-            let ao = off(c.a_off, zo, zi);
-            let bo = off(c.b_off, zo, zi);
+            let ao = c.a_pad + off(c.a_off, zo, zi);
+            let bo = c.b_pad + off(c.b_off, zo, zi);
             let co = zo * c.c_off.0 + zi * c.c_off.1;
             for i in 0..m {
                 for l in 0..k {
@@ -127,8 +143,8 @@ fn run_case(dev: &'static Dev, c: &Case, bf16: bool, rng_seed: u64) -> Result<f6
     let db = dev.upload(&hb)?;
     let dc = dev.upload(&hc)?;
     dev.set_gemm_bf16(bf16);
-    let a = Gm::new(da.ptr, c.lda, c.akc).batch(c.a_off.0, c.a_off.1, c.a_off.2);
-    let b = Gm::new(db.ptr, c.ldb, c.bkc).batch(c.b_off.0, c.b_off.1, c.b_off.2);
+    let a = Gm::new(da.ptr + 4 * c.a_pad as u64, c.lda, c.akc).batch(c.a_off.0, c.a_off.1, c.a_off.2);
+    let b = Gm::new(db.ptr + 4 * c.b_pad as u64, c.ldb, c.bkc).batch(c.b_off.0, c.b_off.1, c.b_off.2);
     let cg = Gm::new(dc.ptr, c.ldc, true).batch(c.c_off.0, c.c_off.1, 1);
     dev.gemm(m, n, k, a, b, cg, c.alpha, c.beta, c.batch)?;
     let got = dc.read()?;
@@ -162,7 +178,7 @@ fn train_gemm_matches_f64_reference() {
         }
     }
     cases.push(Case::new("4096x512x512 Ak,Bk", 4096, 512, 512, true, true));
-    // split-K candidates (z == 1, tiles < 2 * SMs, k >= 1024); some may not trigger on a big GPU
+    // split-K candidates (see `Dev::split_k`); some may not split on a big GPU
     for &(m, n, k) in &[(256, 512, 4096), (512, 512, 4096), (100, 70, 3000)] {
         for &(a, b) in &layouts {
             cases.push(Case::new(&format!("{m}x{n}x{k} {} splitK", lname(a, b)), m, n, k, a, b));
@@ -191,13 +207,90 @@ fn train_gemm_matches_f64_reference() {
         c2.beta = 1.0;
         cases.push(c2);
     }
-    // attention-like batched cases mirroring Tape::attn: b = 2, h = 4, hkv = 2 (g = 2), s = 48, hd = 16
+    // new coverage: Am with float4 loads and a ragged row tail (ld % 4 == 0, m % 4 != 0)
+    for &bkc in &[true, false] {
+        let mut c = Case::new(&format!("131x130x70 Am,B{} vec ragged m", if bkc { "k" } else { "n" }), 131, 130, 70, false, bkc);
+        c.lda = 132;
+        c.ldb = if bkc { 72 } else { 132 };
+        c.ldc = 132;
+        cases.push(c);
+    }
+    // vec = false forced by a misaligned base pointer (ptr % 16 != 0, ld % 4 == 0)
     {
-        let (b, h, hkv, s, hd) = (2usize, 4usize, 2usize, 48usize, 16usize);
+        let mut c = Case::new("130x132x64 Ak,Bk A ptr+4B", 130, 132, 64, true, true);
+        c.a_pad = 1;
+        cases.push(c);
+        let mut c = Case::new("130x132x64 Ak,Bk B ptr+4B", 130, 132, 64, true, true);
+        c.b_pad = 1;
+        cases.push(c);
+        let mut c = Case::new("131x132x64 Am,Bn A+B ptr+4B", 131, 132, 64, false, false);
+        c.lda = 132;
+        c.a_pad = 1;
+        c.b_pad = 1;
+        cases.push(c);
+    }
+    // vec = false forced by a batch stride that is not a multiple of 4
+    {
+        let (m, n, k, z) = (64usize, 64usize, 32usize, 3usize);
+        let mut c = Case::new("batched Ak,Bk odd si", m, n, k, true, true);
+        c.batch = Batch { outer: 1, inner: z };
+        c.a_off = (0, m * k + 1, 1);
+        c.b_off = (0, n * k + 2, 1);
+        c.c_off = (0, m * n);
+        cases.push(c);
+        let mut c = Case::new("batched Ak,Bk odd so", m, n, k, true, true);
+        c.batch = Batch { outer: 2, inner: 2 };
+        c.a_off = (2 * m * k + 1, m * k, 1);
+        c.b_off = (2 * n * k + 3, n * k, 1);
+        c.c_off = (2 * m * n, m * n);
+        cases.push(c);
+    }
+    // split-K with k % 4 != 0 while float4 loads stay enabled (padded ld, or m / n contiguous)
+    for &(a, b) in &[(true, true), (true, false), (false, true), (false, false)] {
+        let mut c = Case::new(&format!("256x512x4097 {} splitK k%4!=0 vec", lname(a, b)), 256, 512, 4097, a, b).split();
+        if a {
+            c.lda = 4100;
+        }
+        if b {
+            c.ldb = 4100;
+        }
+        cases.push(c);
+    }
+    // split-K with beta != 0 and a padded C (ldc != n)
+    for &ldc in &[516usize, 515] {
+        let mut c = Case::new(&format!("256x512x4096 Ak,Bk splitK a=.5 b=.75 ldc={ldc}"), 256, 512, 4096, true, true).ab(0.5, 0.75).split();
+        c.ldc = ldc;
+        cases.push(c);
+    }
+    let mut c = Case::new("100x70x3000 Am,Bn splitK b=1 ldc=n+5", 100, 70, 3000, false, false).ab(1.0, 1.0).split();
+    c.ldc = 75;
+    cases.push(c);
+    // batched: Am,Bk layouts; A-side div > 1
+    {
+        let (m, n, k) = (48usize, 40usize, 16usize);
+        let mut c = Case::new("batched Am,Bk", m, n, k, false, true);
+        c.batch = Batch { outer: 2, inner: 3 };
+        c.a_off = (3 * k * m, k * m, 1);
+        c.b_off = (3 * n * k, n * k, 1);
+        c.c_off = (3 * m * n, m * n);
+        cases.push(c);
+        for &(a, b) in &[(true, true), (false, false)] {
+            let mut c = Case::new(&format!("batched {} A div=2", lname(a, b)), m, n, k, a, b);
+            c.batch = Batch { outer: 2, inner: 4 };
+            c.a_off = (2 * m * k, m * k, 2);
+            c.b_off = (4 * n * k, n * k, 1);
+            c.c_off = (4 * m * n, m * n);
+            cases.push(c);
+        }
+    }
+    // attention-like batched cases mirroring Tape::attn: b = 2, h = 4, hkv = 2 (g = 2), hd = 16;
+    // s = 48 (one tile) and s = 200 (2 x 2 tiles of 128 per batch item, ragged tails)
+    for &s in &[48usize, 200] {
+        let (b, h, hkv, hd) = (2usize, 4usize, 2usize, 16usize);
         let g = h / hkv;
         let bt = Batch { outer: b, inner: h };
         // S = Q K^T: A = q (s x hd, ld h*hd), B = k (div g)
-        let mut c = Case::new("attn S=QK^T", s, s, hd, true, true);
+        let mut c = Case::new(&format!("attn s={s} S=QK^T"), s, s, hd, true, true);
         c.lda = h * hd;
         c.ldb = hkv * hd;
         c.ldc = s;
@@ -208,7 +301,7 @@ fn train_gemm_matches_f64_reference() {
         c.alpha = 0.25;
         cases.push(c);
         // O = P V: A = p (k contiguous), B = v with k = s rows, ld hkv*hd (n contiguous)
-        let mut c = Case::new("attn O=PV", s, hd, s, true, false);
+        let mut c = Case::new(&format!("attn s={s} O=PV"), s, hd, s, true, false);
         c.lda = s;
         c.ldb = hkv * hd;
         c.ldc = h * hd;
@@ -218,7 +311,7 @@ fn train_gemm_matches_f64_reference() {
         c.c_off = (s * h * hd, hd);
         cases.push(c);
         // dV-like: A = P^T (m = s kv rows, k = s queries), B = dO (k rows, n = hd contiguous)
-        let mut c = Case::new("attn dV=P^T dO", s, hd, s, false, false);
+        let mut c = Case::new(&format!("attn s={s} dV=P^T dO"), s, hd, s, false, false);
         c.lda = s;
         c.ldb = h * hd;
         c.ldc = h * hd;
@@ -228,7 +321,7 @@ fn train_gemm_matches_f64_reference() {
         c.c_off = (s * h * hd, hd);
         cases.push(c);
         // dP-like: A = dO (k contiguous), B = V with div g, k contiguous
-        let mut c = Case::new("attn dP=dO V^T", s, s, hd, true, true);
+        let mut c = Case::new(&format!("attn s={s} dP=dO V^T"), s, s, hd, true, true);
         c.lda = h * hd;
         c.ldb = hkv * hd;
         c.ldc = s;
@@ -238,24 +331,39 @@ fn train_gemm_matches_f64_reference() {
         c.c_off = (h * s * s, s * s);
         c.beta = 1.0;
         cases.push(c);
+        // dS^T-like, A m-contiguous with B k-contiguous over several tiles
+        let mut c = Case::new(&format!("attn s={s} Am,Bk"), s, hd, s, false, true);
+        c.lda = s;
+        c.ldb = hkv * hd;
+        c.ldc = h * hd;
+        c.batch = bt;
+        c.a_off = (h * s * s, s * s, 1);
+        c.b_off = (s * hkv * hd, hd, g);
+        c.c_off = (s * h * hd, hd);
+        cases.push(c);
     }
 
     let precisions = [(true, "bf16", 1.5e-2f64), (false, "tf32", 2e-3f64)];
     let mut fails = Vec::new();
+    let mut runs = 0usize;
+    let mut skipped_prec = 0usize;
     for (ci, c) in cases.iter().enumerate() {
         let z = c.batch.outer * c.batch.inner;
-        let tiles = c.m.div_ceil(128) * c.n.div_ceil(128);
-        let split = if z == 1 && tiles < target && c.k >= 1024 {
-            let ks = target.div_ceil(tiles).min(c.k / 256).max(1);
-            let kc = c.k.div_ceil(ks).div_ceil(32) * 32;
-            c.k.div_ceil(kc)
-        } else {
-            1
-        };
+        // the split-K decision `Dev::hgemm` makes (bf16 only; TF32 never splits)
+        let split = Dev::split_k(c.m, c.n, c.k, z, target).0;
+        if c.want_split {
+            assert!(
+                split > 1,
+                "case '{}' is meant to cover split-K but the replicated Dev::hgemm rule gives split = 1 \
+                 (sms = {sms}); the rule changed or the shape no longer splits",
+                c.name
+            );
+        }
         for &(bf16, pname, tol) in &precisions {
             dev.set_gemm_bf16(bf16);
             if dev.gemm_is_bf16() != bf16 {
                 eprintln!("note: FPT_GEMM/FPT_GEMM_EXACT pins the precision; skipping {pname}");
+                skipped_prec += 1;
                 continue;
             }
             let err = run_case(dev, c, bf16, 1000 + ci as u64).expect("gemm");
@@ -265,10 +373,17 @@ fn train_gemm_matches_f64_reference() {
                 c.name, c.m, c.n, c.k, z, c.lda, c.ldb, c.ldc, c.alpha, c.beta, split, err, tol,
                 if ok { "ok" } else { "FAIL" }
             );
+            runs += 1;
             if !ok {
                 fails.push(format!("{} [{pname}] err {err:.3e}", c.name));
             }
         }
     }
+    println!(
+        "ran {runs} case x precision runs: {} cases x {} precision(s) (bf16 tol 1.5e-2, tf32 tol 2e-3), {} split-K cases asserted, {skipped_prec} skipped",
+        cases.len(),
+        precisions.len(),
+        cases.iter().filter(|c| c.want_split).count()
+    );
     assert!(fails.is_empty(), "{} GEMM case(s) out of tolerance:\n{}", fails.len(), fails.join("\n"));
 }

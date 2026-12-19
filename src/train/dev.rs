@@ -83,9 +83,17 @@ impl Dev {
     /// pins the precision: FPT_GEMM=tf32|bf16, or FPT_GEMM_EXACT (3xTF32).  Frozen Q4_0
     /// and codebook B operands always take the TF32 kernels.
     pub fn set_gemm_bf16(&self, want: bool) {
-        let pinned = std::env::var("FPT_GEMM").ok();
         let exact = std::env::var_os("FPT_GEMM_EXACT").is_some();
-        self.gemm_bf16.set(!exact && pinned.map_or(want, |v| v == "bf16"));
+        let pinned = match std::env::var("FPT_GEMM").ok().as_deref() {
+            None | Some("") => None,
+            Some("bf16") => Some(true),
+            Some("tf32") => Some(false),
+            Some(v) => {
+                eprintln!("warning: FPT_GEMM={v} ignored (bf16 or tf32)");
+                None
+            }
+        };
+        self.gemm_bf16.set(!exact && pinned.unwrap_or(want));
     }
 
     pub fn gemm_is_bf16(&self) -> bool {
@@ -216,18 +224,21 @@ impl Dev {
             eprintln!("{:>10.2} {:>5.1}% {:>8} {:>10.1}  {}", t * 1e3, 100.0 * t / total.max(1e-12), n, t * 1e6 / *n as f64, k);
         }
         eprintln!("total {:.2} ms over {} launches", total * 1e3, count);
-        // registers per thread and resident blocks per SM of each kernel
+        // registers, local memory (register spills) and resident blocks per SM of each kernel
         let cu = &self.gpu.cu;
         let mut names: Vec<(&'static str, u32)> = self.prof_blocks.borrow().iter().map(|(k, v)| (*k, *v)).collect();
         names.sort();
         for (name, block) in names {
             let Ok(f) = self.func(name) else { continue };
-            let (mut regs, mut occ) = (0, 0);
+            let (mut regs, mut local, mut occ) = (0, 0, 0);
             unsafe {
                 (cu.cuFuncGetAttribute)(&mut regs, cuda::CU_FUNC_ATTRIBUTE_NUM_REGS, f);
-                (cu.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut occ, f, block as i32, 0);
+                (cu.cuFuncGetAttribute)(&mut local, cuda::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, f);
+                if (cu.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut occ, f, block as i32, 0) != 0 {
+                    occ = -1;
+                }
             }
-            eprintln!("  {name}: {regs} regs/thread, {block} threads, {occ} blocks/SM");
+            eprintln!("  {name}: {regs} regs/thread, {local} B local (spills), {block} threads, {occ} blocks/SM");
         }
     }
 
@@ -350,18 +361,13 @@ impl Dev {
             (false, false) => "k_hgemm_mn",
         };
         let z = batch.outer * batch.inner;
-        let tiles = m.div_ceil(128) * n.div_ceil(128);
-        let target = 2 * self.gpu.sms.max(1) as usize;
-        let (mut ks, mut kc) = (1, k.max(1));
-        if z == 1 && tiles < target && k >= 1024 {
-            ks = target.div_ceil(tiles).min(k / 256).max(1);
-            kc = k.div_ceil(ks).div_ceil(32) * 32;
-            ks = k.div_ceil(kc);
-        }
+        let (ks, kc) = Self::split_k(m, n, k, z, 2 * self.gpu.sms.max(1) as usize);
         let ws = if ks > 1 { Some(self.alloc(ks * m * n)?) } else { None };
         // float4 loads need 16-byte aligned rows and batch offsets
         let vec = |g: &Gm| g.ptr % 16 == 0 && g.ld % 4 == 0 && g.so % 4 == 0 && g.si % 4 == 0;
-        let flags = vec(&a) as i32 | (vec(&b) as i32) << 1;
+        // float2 stores of C need 8-byte aligned rows and batch offsets
+        let pair = c.ptr % 8 == 0 && c.ld % 2 == 0 && c.so % 2 == 0 && c.si % 2 == 0;
+        let flags = vec(&a) as i32 | (vec(&b) as i32) << 1 | (pair as i32) << 2;
         self.launch_l(
             name,
             (n.div_ceil(128) as u32, m.div_ceil(128) as u32, (z * ks) as u32),
@@ -395,14 +401,41 @@ impl Dev {
             Some(|| format!("{name} m{m} n{n} k{k} z{z} s{ks}")),
         )?;
         if let Some(w) = &ws {
-            self.launch(
+            // 4 columns per thread when ws and C rows are 16-byte aligned
+            let v4 = n % 4 == 0 && c.ptr % 16 == 0 && c.ld % 4 == 0;
+            let per_row = if v4 { n / 4 } else { n };
+            self.launch_l(
                 "k_splitk_reduce",
-                Self::grid1(m * n),
-                256,
-                &[A::P(w.ptr), A::P(c.ptr), A::I(m as i32), A::I(n as i32), A::I(c.ld as i32), A::I(ks as i32), A::F(alpha), A::F(beta)],
+                (m as u32, per_row.div_ceil(128) as u32, 1),
+                128,
+                &[A::P(w.ptr), A::P(c.ptr), A::I(m as i32), A::I(n as i32), A::I(c.ld as i32), A::I(ks as i32), A::F(alpha), A::F(beta), A::I(v4 as i32)],
+                Some(|| format!("k_splitk_reduce m{m} n{n} s{ks}")),
             )?;
         }
         Ok(())
+    }
+
+    /// Split-K for `hgemm`: (number of splits, k per split, a multiple of 32).  Splits
+    /// only unbatched GEMMs with k >= 1024 whose output tiles fill the `slots` (resident
+    /// blocks on the GPU) badly: with time per split ~ waves / splits, it takes the
+    /// smallest split count that is fastest, if that saves at least 25%.
+    pub fn split_k(m: usize, n: usize, k: usize, z: usize, slots: usize) -> (usize, usize) {
+        let tiles = m.div_ceil(128) * n.div_ceil(128);
+        if z != 1 || k < 1024 || tiles == 0 {
+            return (1, k.max(1));
+        }
+        let cost = |ks: usize| (tiles * ks).div_ceil(slots) as f64 / ks as f64;
+        let mut best = 1;
+        for ks in 2..=(k / 256).min(16) {
+            if cost(ks) < cost(best) - 1e-9 {
+                best = ks;
+            }
+        }
+        if cost(best) > 0.75 * cost(1) {
+            return (1, k);
+        }
+        let kc = k.div_ceil(best).div_ceil(32) * 32;
+        (k.div_ceil(kc), kc)
     }
 }
 

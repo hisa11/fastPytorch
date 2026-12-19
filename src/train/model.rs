@@ -207,25 +207,29 @@ impl Model {
     pub fn forward(&self, tp: &mut Tape, ids: &Rc<IBuf>, b: usize, s: usize) -> R<Tensor> {
         let c = &self.cfg;
         let emb = &self.params[0].t;
-        let mut x = tp.embed(emb, ids)?;
+        let x0 = tp.embed(emb, ids)?;
+        if c.n_layer == 0 {
+            let h = tp.rms(&x0, &self.params.last().unwrap().t, c.eps)?;
+            return tp.linear(&h, emb);
+        }
+        let mut x = x0;
+        let mut h = tp.rms(&x, self.p(0, "attn_norm"), c.eps)?;
         for l in 0..c.n_layer {
-            let h = tp.rms(&x, self.p(l, "attn_norm"), c.eps)?;
             let q = tp.linear(&h, self.p(l, "wq"))?;
             let k = tp.linear(&h, self.p(l, "wk"))?;
             let v = tp.linear(&h, self.p(l, "wv"))?;
-            let q = tp.rope(&q, c.n_head, c.hd, s, 0, c.rope_base)?;
-            let k = tp.rope(&k, c.n_kv, c.hd, s, 0, c.rope_base)?;
-            let a = tp.attn(&q, &k, &v, b, s, c.n_head, c.n_kv, c.hd)?;
+            let a = tp.attn_rope(&q, &k, &v, b, s, c.n_head, c.n_kv, c.hd, 0, c.rope_base, None)?;
             let o = tp.linear(&a, self.p(l, "wo"))?;
-            x = tp.add(&x, &o)?;
-            let h = tp.rms(&x, self.p(l, "ffn_norm"), c.eps)?;
-            let gu = tp.linear(&h, self.p(l, "wgu"))?;
+            let (x1, h1) = tp.add_rms(&x, &o, self.p(l, "ffn_norm"), c.eps)?;
+            let gu = tp.linear(&h1, self.p(l, "wgu"))?;
             let f = tp.swiglu(&gu)?;
             let o = tp.linear(&f, self.p(l, "wdn"))?;
-            x = tp.add(&x, &o)?;
+            let next_g = if l + 1 < c.n_layer { self.p(l + 1, "attn_norm") } else { &self.params.last().unwrap().t };
+            let (x2, h2) = tp.add_rms(&x1, &o, next_g, c.eps)?;
+            x = x2;
+            h = h2;
         }
-        let x = tp.rms(&x, &self.params.last().unwrap().t, c.eps)?;
-        tp.linear(&x, emb)
+        tp.linear(&h, emb)
     }
 
     /// Mean next-token cross entropy ([sum, count] tensor) of b windows of s + 1

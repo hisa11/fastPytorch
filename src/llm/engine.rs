@@ -151,6 +151,17 @@ const NSPLIT: usize = 64;
 pub const MMAX: usize = 16;
 /// most slots of batched decoding (above MMAX: wide steps on the prefill GEMMs)
 pub const BMAX: usize = 64;
+
+/// Experiment (FPT_W8_V2=1): the int8 prefill GEMM with 128 x 128 blocks, one per SM;
+/// its dynamic shared memory (FPT_W8_ST2 stages of FPT_I8_KS k blocks of at most
+/// 6912 bytes, at least the 128 x 65 f32 epilogue tile).
+fn w8_v2_smem() -> Option<u32> {
+    if !std::env::var("FPT_W8_V2").is_ok_and(|v| v == "1") {
+        return None;
+    }
+    let ev = |k: &str, d: u32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    Some((ev("FPT_W8_ST2", 3) * ev("FPT_I8_KS", 4) * 6912).max(128 * 65 * 4))
+}
 const ST_BYTES: usize = 8192;
 const ST_TOKS: u64 = 64;
 /// start of the batched-decoding slot table in the state block (kept across `begin`)
@@ -1146,11 +1157,27 @@ impl LlmEngine {
             ("VC", format!("0x{:x}ull", rbuf + o_vc as u64)),
             ("KV8", (opts.kv8 as u8).to_string()),
             ("PF_I8", (pf_i8 as u8).to_string()),
+            // experiment: int8 GEMM warp tile (0: 32 x 32, 1: 16 x 64) and stage shape
+            ("W8_TILE", std::env::var("FPT_W8_TILE").unwrap_or("0".into())),
+            ("W8_DIAG", std::env::var("FPT_W8_DIAG").unwrap_or("0".into())),
+            ("W8_V2", (w8_v2_smem().is_some() as u8).to_string()),
+            ("W8_ST2", std::env::var("FPT_W8_ST2").unwrap_or("3".into())),
+            ("W8_SMEM2", w8_v2_smem().unwrap_or(0).to_string()),
+            ("I8_KS", std::env::var("FPT_I8_KS").unwrap_or("4".into())),
+            ("I8_STAGES", std::env::var("FPT_I8_STAGES").unwrap_or("2".into())),
             ("XQB", format!("0x{:x}ull", rbuf + o_xqb as u64)),
             ("XQS", format!("0x{:x}ull", rbuf + o_xqs as u64)),
             // k blocks per activation scale: the weights' scale group with low-bit weights
             // (also for Q4_0 matrices of a mixed plan: 32 w_gs-input groups then)
-            ("XG", if all_bits.iter().any(|&b| b > 0) { opts.w_gs / 32 } else { 1 }.to_string()),
+            ("XG", match std::env::var("FPT_XG").ok().and_then(|v| v.parse::<usize>().ok()) {
+                // experiment: a finer activation scale group (must divide w_gs / 32)
+                Some(x) => x,
+                None => if all_bits.iter().any(|&b| b > 0) { opts.w_gs / 32 } else { 1 },
+            }.to_string()),
+            // experiment: activation levels +-A_QMAX (7 simulates int4 activations)
+            ("A_QMAX", std::env::var("FPT_A_QMAX").unwrap_or("127".into())),
+            ("A_QMAX_O", std::env::var("FPT_A_QMAX_O").unwrap_or("127".into())),
+            ("A_QMAX_DN", std::env::var("FPT_A_QMAX_DN").unwrap_or("127".into())),
             ("WCB3_I8L", format!("0x{:08x}u", cb3i.0[0])),
             ("WCB3_I8H", format!("0x{:08x}u", cb3i.0[1])),
             ("WCB2_I8", format!("0x{:08x}u", cb2i.0[0])),
@@ -1408,7 +1435,7 @@ impl LlmEngine {
     fn prefill_kernels(&self, head: bool, tail: bool) -> Result<Vec<Kern>, String> {
         let c = &self.cfg;
         let pf = self.pf;
-        let (tt, pu) = ((pf / 64) as u32, pf as u32);
+        let pu = pf as u32;
         let rb = |n: usize| (n / 128) as u32;
         let g = c.n_head / c.n_kv;
         // must match PA_SMEM in kernels.rs: fp16 K/V tiles (double buffered, or single
@@ -1426,7 +1453,7 @@ impl LlmEngine {
             v.extend(self.had_kern("d", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 0, dy)?);
             v.extend(self.q8_kern(0, pu, dy)?);
-            v.push(self.kern("pqkv", "k_pqkv", (tt, rb(c.nq() + 2 * c.nkv())), 256, vec![l, dy])?);
+            v.push(self.gemm_kern("pqkv", "k_pqkv", rb(c.nq() + 2 * c.nkv()), vec![l, dy])?);
             if self.kv_rot() {
                 v.push(self.kern("rot", "k_rot", (pu, 1), 256, vec![l, 0, dy])?);
             }
@@ -1440,16 +1467,16 @@ impl LlmEngine {
             v.extend(self.had_kern("q", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 1, dy)?);
             v.extend(self.q8_kern(1, pu, dy)?);
-            v.push(self.kern("pwo", "k_pwo", (tt, rb(c.d)), 256, vec![l, dy])?);
+            v.push(self.gemm_kern("pwo", "k_pwo", rb(c.d), vec![l, dy])?);
             v.push(self.kern("rms", "k_rms_m1", (pu, 1), 256, vec![2 * l + 1, -1])?);
             v.extend(self.had_kern("d", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 2, dy)?);
             v.extend(self.q8_kern(0, pu, dy)?);
-            v.push(self.kern("pgu", "k_pgu", (tt, rb(2 * c.ffn)), 256, vec![l, dy])?);
+            v.push(self.gemm_kern("pgu", "k_pgu", rb(2 * c.ffn), vec![l, dy])?);
             v.extend(self.had_kern("f", pu, pf as i32, dy)?);
             v.extend(self.hacc_kern(l, 3, dy)?);
             v.extend(self.q8_kern(2, pu, dy)?);
-            v.push(self.kern("pdn", "k_pdn", (tt, rb(c.d)), 256, vec![l, dy])?);
+            v.push(self.gemm_kern("pdn", "k_pdn", rb(c.d), vec![l, dy])?);
         }
         if let Some(k) = self.requant_kern(pf as i32, dy, 1)? {
             v.push(k);
@@ -1600,6 +1627,21 @@ impl LlmEngine {
     }
 
     /// Hessian accumulation of the input of matrix `which` of layer `l` (calibration).
+    /// A prefill GEMM over a chunk: 64-token blocks, or 128-token blocks with dynamic
+    /// shared memory for the int8 GEMM version 2 (`w8_v2_smem`).
+    fn gemm_kern(&self, tag: &'static str, name: &str, rblocks: u32, args: Vec<i32>) -> Result<Kern, String> {
+        match w8_v2_smem().filter(|_| self.pf_i8) {
+            Some(sm) => {
+                let mut k = self.kern(tag, name, (self.pf.div_ceil(128) as u32, rblocks), 256, args)?;
+                k.smem = sm;
+                let cu = &self.gpu.cu;
+                ck(cu, unsafe { (cu.cuFuncSetAttribute)(k.f, cuda::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, sm as i32) }, "smem attr")?;
+                Ok(k)
+            }
+            None => self.kern(tag, name, ((self.pf / 64) as u32, rblocks), 256, args),
+        }
+    }
+
     fn hacc_kern(&self, l: i32, which: i32, dyn_: i32) -> Result<Option<Kern>, String> {
         if self.opts.calib == 0 {
             return Ok(None);

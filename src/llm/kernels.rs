@@ -1377,6 +1377,9 @@ FI void lmr_body() {
 // ---------------------------------------------------------------------------------
 #define PF_STAGES 4
 #define PF_TS 65
+// int32 tensor-core sum -> float without cvt (see w8_gemm)
+#define W8_BIAS 0x4B400000
+FI float w8_f(int c) { return __int_as_float(c) - 12582912.f; }
 // int8 GEMM pipeline: I8_KS k blocks per stage, I8_STAGES stages (measured on the
 // 4060 Laptop, 8B, 256-token chunks: (4, 2) 3020 tok/s > (2, 4) 2779 > (2, 3) 2715 >
 // (1, 4) 2592; the tensor cores are not the limit, barriers and load latency are)
@@ -1547,31 +1550,77 @@ FI void w8_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* 
   constexpr int NB = K / 32, SG = WB ? WSG : 1, RGB = WB ? WB * 128 : 512, NW16 = 4 * RGB / 16;
   constexpr int KS = I8_KS, SB = KS * 4608, NC = NW16 + 16 + 128 + 16;
   static_assert(I8_STAGES * SB <= PF_SMEM && NB % KS == 0 && (XG % SG == 0 || SG % XG == 0), "smem / groups");
+  // The int32 sums start at the bit pattern of 1.5 * 2^23 (W8_BIAS), so that a sum
+  // reads as the float 1.5 * 2^23 + sum: exact while |sum| < 2^22, i.e. for scale
+  // groups of up to 256 inputs of |level| <= 127.  One full-rate float subtraction
+  // then replaces cvt.rn.f32.s32, which runs at 16 per clock per SM on sm_89 (an
+  // eighth of the FMA rate).
+  static_assert(32 * (SG < XG ? SG : XG) * 127 * 127 < (1 << 22), "int32 sums must stay below 2^22");
   // stage st, sub-block j: weights, weight scales, int8 activations, activation scales
 #define W8_WS(st, j) (sm + (st) * SB + (j) * 2048)
 #define W8_SS(st, j) (sm + (st) * SB + KS * 2048 + (j) * 256)
 #define W8_XS(st, j) (sm + (st) * SB + KS * 2304 + (j) * 2048)
 #define W8_XD(st, j) (sm + (st) * SB + KS * 4352 + (j) * 256)
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-  const int wr = warp & 3, wt = warp >> 2, rb = blockIdx.y, t0 = blockIdx.x * 64;
+  const int rb = blockIdx.y, t0 = blockIdx.x * 64;
+  // warp tile: W8_TILE 1 = 16 rows x 64 tokens (half mh of 32-row group rg: every
+  // warp decodes only its own weights), else 32 rows x 32 tokens
+#if W8_TILE == 1
+  constexpr int MT = 1, NT = 8;
+  const int rg = warp >> 1, mh = warp & 1, tb = 0;
+#else
+  constexpr int MT = 2, NT = 4;
+  const int rg = warp & 3, mh = 0, tb = (warp >> 2) * 32;
+#endif
+  // Copy plan of this thread, the same in every sub-block j of every stage: chunk c
+  // (16 bytes) of a sub-block is a weight chunk, a weight scale chunk, an activation
+  // chunk or an activation scale chunk; its source advances with the k block.  The
+  // scale chunks are only copied for the sub-blocks that end a scale group (the
+  // conversion reads them there).
+  constexpr int NCT = (NC + 255) / 256;
+  const u8* csrc[NCT];
+  u32 cdst[NCT];
+  int ckind[NCT];
+  bool cval[NCT];
+  const u32 sm0 = smem_addr(sm);
+#pragma unroll
+  for (int q = 0; q < NCT; ++q) {
+    const int c = tid + q * 256;
+    ckind[q] = c < NW16 ? 0 : c < NW16 + 16 ? 1 : c < NW16 + 144 ? 2 : c < NC ? 3 : 4;
+    cval[q] = true;
+    if (c < NW16) {
+      const int i = c / (RGB / 16), jj = c % (RGB / 16);
+      csrc[q] = wq + (u64)(rb * 4 + i) * NB * RGB + jj * 16;
+      cdst[q] = sm0 + i * RGB + jj * 16;
+    } else if (c < NW16 + 16) {
+      const int i = (c - NW16) >> 2, jj = (c - NW16) & 3;
+      csrc[q] = ws + (u64)(rb * 4 + i) * (NB / SG) * 64 + jj * 16;
+      cdst[q] = sm0 + KS * 2048 + i * 64 + jj * 16;
+    } else if (c < NW16 + 144) {
+      const int tok = (c - NW16 - 16) >> 1, jj = (c - NW16 - 16) & 1;
+      cval[q] = t0 + tok < ntok;
+      csrc[q] = xq + (u64)(cval[q] ? t0 + tok : 0) * K + jj * 16;
+      cdst[q] = sm0 + KS * 2304 + tok * 32 + jj * 16;
+    } else {
+      // the activation scales of the 64 tokens (rows past ntok: whatever the buffer
+      // holds; their columns are not stored)
+      const int jj = c - NW16 - 144;
+      csrc[q] = (const u8*)XQS + (u64)(t0 + jj * 4) * 4;
+      cdst[q] = sm0 + KS * 4352 + jj * 16;
+    }
+  }
   auto load = [&](int st, int kb0) {
-    for (int cc = tid; cc < KS * NC; cc += 256) {
-      const int j = cc / NC, c = cc - j * NC, kb = kb0 + j;
-      if (c < NW16) {
-        const int i = c / (RGB / 16), jj = c % (RGB / 16);
-        cp_async16(W8_WS(st, j) + i * RGB + jj * 16, wq + ((u64)(rb * 4 + i) * NB + kb) * RGB + jj * 16, true);
-      } else if (c < NW16 + 16) {
-        const int i = (c - NW16) >> 2, jj = (c - NW16) & 3;
-        cp_async16(W8_SS(st, j) + i * 64 + jj * 16, ws + ((u64)(rb * 4 + i) * (NB / SG) + kb / SG) * 64 + jj * 16, true);
-      } else if (c < NW16 + 144) {
-        const int tok = (c - NW16 - 16) >> 1, jj = (c - NW16 - 16) & 1;
-        const bool v = t0 + tok < ntok;
-        cp_async16(W8_XS(st, j) + tok * 32 + jj * 16, xq + (u64)(v ? t0 + tok : 0) * K + kb * 32 + jj * 16, v);
-      } else {
-        // the activation scales of the 64 tokens (rows past ntok: whatever the
-        // buffer holds; their columns are not stored)
-        const int jj = c - NW16 - 144;
-        cp_async16(W8_XD(st, j) + jj * 16, (const float*)XQS + (u64)(kb / XG) * PF + t0 + jj * 4, true);
+#pragma unroll
+    for (int j = 0; j < KS; ++j) {
+      const int kb = kb0 + j;
+      const bool conv = (kb + 1) % SG == 0 || (kb + 1) % XG == 0;
+#pragma unroll
+      for (int q = 0; q < NCT; ++q) {
+        const int k = ckind[q];
+        if (k == 4 || ((k == 1 || k == 3) && !conv)) continue;
+        const u64 off = k == 0 ? (u64)kb * RGB : k == 1 ? (u64)(kb / SG) * 64 : k == 2 ? (u64)kb * 32 : (u64)(kb / XG) * PF * 4;
+        const u32 d = cdst[q] + st * SB + j * (k == 1 || k == 3 ? 256 : 2048);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(csrc[q] + off), "r"(cval[q] ? 16 : 0) : "memory");
       }
     }
   };
@@ -1580,20 +1629,26 @@ FI void w8_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* 
     if (st * KS < NB) load(st, st * KS);
     cp_commit();
   }
-  float acc[2][4][4];
-  int ci[2][4][4];
+  float acc[MT][NT][4];
+  int ci[MT][NT][4];
 #pragma unroll
-  for (int mt = 0; mt < 2; ++mt)
+  for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt)
+    for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-      for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.f, ci[mt][nt][i] = 0;
+      for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.f, ci[mt][nt][i] = W8_BIAS;
 #if WQ
   const float cbs = WB == 3 ? WCB3_S : WB == 2 ? WCB2_S : 1.f;
 #else
   const float cbs = 1.f;
 #endif
   for (int kb0 = 0; kb0 < NB; kb0 += KS) {
+#if W8_DIAG == 3
+    // diagnostic: no copies after the first stage
+    if (kb0 == 0) cp_wait<0>();
+    __syncthreads();
+    const int st = 0;
+#else
     cp_wait<I8_STAGES - 2>();
     __syncthreads();
     {
@@ -1602,55 +1657,76 @@ FI void w8_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* 
       cp_commit();
     }
     const int st = (kb0 / KS) % I8_STAGES;
+#endif
 #pragma unroll
     for (int j = 0; j < KS; ++j) {
       const int kb = kb0 + j;
-      u32 a8[2][4];
+      u32 a8[MT][4];
+      // fragment words: tile mt slab s -> fw[2 mt + s]
+      u32 fw[4];
       if constexpr (WB == 0) {
-        const v4 q = *(const v4*)(W8_WS(st, j) + wr * 512 + lane * 16);
-        q4_s8(q.v[0], a8[0][0], a8[0][1]);
-        q4_s8(q.v[1], a8[0][2], a8[0][3]);
-        q4_s8(q.v[2], a8[1][0], a8[1][1]);
-        q4_s8(q.v[3], a8[1][2], a8[1][3]);
+        const v4 q = *(const v4*)(W8_WS(st, j) + rg * 512 + lane * 16);
+#pragma unroll
+        for (int f = 0; f < 4; ++f) fw[f] = q.v[f];
       } else {
 #if WQ
-        u32 w[WB], xs[4];
+        u32 w[WB];
 #pragma unroll
-        for (int bb = 0; bb < WB; ++bb) w[bb] = *(const u32*)(W8_WS(st, j) + wr * RGB + (bb * 32 + lane) * 4);
-        chunk_nibs<WB>(w, xs);
-        cb_s8<WB>(xs[0], a8[0][0], a8[0][1]);
-        cb_s8<WB>(xs[1], a8[0][2], a8[0][3]);
-        cb_s8<WB>(xs[2], a8[1][0], a8[1][1]);
-        cb_s8<WB>(xs[3], a8[1][2], a8[1][3]);
+        for (int bb = 0; bb < WB; ++bb) w[bb] = *(const u32*)(W8_WS(st, j) + rg * RGB + (bb * 32 + lane) * 4);
+        chunk_nibs<WB>(w, fw);
 #endif
       }
-      uint2 b[4];
 #pragma unroll
-      for (int nt = 0; nt < 4; ++nt) b[nt] = *(const uint2*)(W8_XS(st, j) + (wt * 32 + nt * 8 + g) * 32 + t * 8);
-#pragma unroll
-      for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          mma_s8(ci[mt][nt], a8[mt], b[nt].x, b[nt].y);
+      for (int mt = 0; mt < MT; ++mt) {
+        // MT = 1: the warp's half mh (a select, not a dynamic register index)
+        const u32 f0 = MT == 2 ? fw[2 * mt] : (mh ? fw[2] : fw[0]);
+        const u32 f1 = MT == 2 ? fw[2 * mt + 1] : (mh ? fw[3] : fw[1]);
+#if W8_DIAG == 2
+        // diagnostic: no dequant
+        a8[mt][0] = f0; a8[mt][1] = f0 ^ 0x1111u; a8[mt][2] = f1; a8[mt][3] = f1 ^ 0x1111u;
+        continue;
+#endif
+        if constexpr (WB == 0) {
+          q4_s8(f0, a8[mt][0], a8[mt][1]);
+          q4_s8(f1, a8[mt][2], a8[mt][3]);
+        } else {
+#if WQ
+          cb_s8<WB>(f0, a8[mt][0], a8[mt][1]);
+          cb_s8<WB>(f1, a8[mt][2], a8[mt][3]);
+#endif
         }
+      }
+      uint2 b[NT];
+#pragma unroll
+      for (int nt = 0; nt < NT; ++nt) {
+#if W8_DIAG == 4
+        // diagnostic: one activation fragment load per k block
+        if (nt) { b[nt] = make_uint2(b[0].x ^ nt, b[0].y); continue; }
+#endif
+        b[nt] = *(const uint2*)(W8_XS(st, j) + (tb + nt * 8 + g) * 32 + t * 8);
+      }
+#pragma unroll
+      for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) mma_s8(ci[mt][nt], a8[mt], b[nt].x, b[nt].y);
       if ((kb + 1) % SG == 0 || (kb + 1) % XG == 0) {
         // end of a weight or activation scale group: to f32
-        const uint2 sc = *(const uint2*)(W8_SS(st, j) + wr * 64 + g * 8);
-        float2 dx[4];
+        const uint2 sc = *(const uint2*)(W8_SS(st, j) + rg * 64 + g * 8);
+        float2 dx[NT];
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) dx[nt] = *(const float2*)(W8_XD(st, j) + (wt * 32 + nt * 8 + 2 * t) * 4);
+        for (int nt = 0; nt < NT; ++nt) dx[nt] = *(const float2*)(W8_XD(st, j) + (tb + nt * 8 + 2 * t) * 4);
 #pragma unroll
-        for (int mt = 0; mt < 2; ++mt) {
-          const u32 sx = mt ? sc.y : sc.x;
+        for (int mt = 0; mt < MT; ++mt) {
+          const u32 sx = (MT == 2 ? mt : mh) ? sc.y : sc.x;
           const float dg = lo_f(sx) * cbs, dg8 = hi_f(sx) * cbs;
 #pragma unroll
-          for (int nt = 0; nt < 4; ++nt) {
-            acc[mt][nt][0] = fmaf((float)ci[mt][nt][0], dg * dx[nt].x, acc[mt][nt][0]);
-            acc[mt][nt][1] = fmaf((float)ci[mt][nt][1], dg * dx[nt].y, acc[mt][nt][1]);
-            acc[mt][nt][2] = fmaf((float)ci[mt][nt][2], dg8 * dx[nt].x, acc[mt][nt][2]);
-            acc[mt][nt][3] = fmaf((float)ci[mt][nt][3], dg8 * dx[nt].y, acc[mt][nt][3]);
+          for (int nt = 0; nt < NT; ++nt) {
+            acc[mt][nt][0] = fmaf(w8_f(ci[mt][nt][0]), dg * dx[nt].x, acc[mt][nt][0]);
+            acc[mt][nt][1] = fmaf(w8_f(ci[mt][nt][1]), dg * dx[nt].y, acc[mt][nt][1]);
+            acc[mt][nt][2] = fmaf(w8_f(ci[mt][nt][2]), dg8 * dx[nt].x, acc[mt][nt][2]);
+            acc[mt][nt][3] = fmaf(w8_f(ci[mt][nt][3]), dg8 * dx[nt].y, acc[mt][nt][3]);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) ci[mt][nt][i] = 0;
+            for (int i = 0; i < 4; ++i) ci[mt][nt][i] = W8_BIAS;
           }
         }
       }
@@ -1664,12 +1740,12 @@ FI void w8_gemm(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* 
   __syncthreads();
   float* tile = (float*)sm;
 #pragma unroll
-  for (int mt = 0; mt < 2; ++mt)
+  for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt)
+    for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const int row = wr * 32 + mt * 16 + g + ((i & 2) ? 8 : 0), tok = wt * 32 + nt * 8 + 2 * t + (i & 1);
+        const int row = rg * 32 + (MT == 2 ? mt : mh) * 16 + g + ((i & 2) ? 8 : 0), tok = tb + nt * 8 + 2 * t + (i & 1);
         tile[row * PF_TS + tok] = acc[mt][nt][i];
       }
   __syncthreads();
@@ -1686,12 +1762,193 @@ FI void w8_gemm_l(const u8* __restrict__ wq, const u8* __restrict__ ws, int b, c
   w8_gemm<K, L>(wq, ws, xq, ntok, sm);
 }
 #define W8_GEMM(K, layer, i, nt, sm) w8_gemm_l<K, WSET##i>(WQS(layer, i), WSD(layer, i), WBITS(layer, i), (const u8*)XQB, nt, sm)
+#if W8_V2
+// Version 2 of the int8 GEMM for whole prompt chunks: block = 128 weight rows x 128
+// tokens with one block per SM (dynamic shared memory W8_SMEM2, up to 255 registers),
+// warp = 32 rows x 64 tokens (2 x 8 m16n8k32 per k block), so each dequantised weight
+// fragment and each scale conversion serves twice the tensor work of w8_gemm.  The
+// 128 x 128 result goes through the epilogue tile in two halves of 64 tokens:
+// epi(tile, h) for tokens t0 + 64 h ...
+template <int K, int WB, class E>
+FI void w8_gemm2(const u8* __restrict__ wq, const u8* __restrict__ ws, const u8* __restrict__ xq, int ntok, u8* sm, E epi) {
+  constexpr int NB = K / 32, SG = WB ? WSG : 1, RGB = WB ? WB * 128 : 512, NW16 = 4 * RGB / 16;
+  constexpr int KS = I8_KS, ST = W8_ST2;
+  // stage layout (per k block j): weights 4 RGB, weight scales 256, activations 4096,
+  // activation scales 512
+  constexpr int OS = KS * 4 * RGB, OX = OS + KS * 256, OD = OX + KS * 4096, SB = OD + KS * 512;
+  constexpr int NC = NW16 + 16 + 256 + 32, NCT = (NC + 255) / 256;
+  static_assert(ST * SB <= W8_SMEM2 && 128 * PF_TS * 4 <= W8_SMEM2 && NB % KS == 0 && (XG % SG == 0 || SG % XG == 0), "smem / groups");
+  static_assert(32 * (SG < XG ? SG : XG) * 127 * 127 < (1 << 22), "int32 sums must stay below 2^22");
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int rb = blockIdx.y, t0 = blockIdx.x * 128, rg = warp & 3, tb = (warp >> 2) * 64;
+  // copy plan (see w8_gemm)
+  const u8* csrc[NCT];
+  u32 cdst[NCT];
+  int ckind[NCT];
+  bool cval[NCT];
+  const u32 sm0 = smem_addr(sm);
+#pragma unroll
+  for (int q = 0; q < NCT; ++q) {
+    const int c = tid + q * 256;
+    ckind[q] = c < NW16 ? 0 : c < NW16 + 16 ? 1 : c < NW16 + 272 ? 2 : c < NC ? 3 : 4;
+    cval[q] = true;
+    if (c < NW16) {
+      const int i = c / (RGB / 16), jj = c % (RGB / 16);
+      csrc[q] = wq + (u64)(rb * 4 + i) * NB * RGB + jj * 16;
+      cdst[q] = sm0 + i * RGB + jj * 16;
+    } else if (c < NW16 + 16) {
+      const int i = (c - NW16) >> 2, jj = (c - NW16) & 3;
+      csrc[q] = ws + (u64)(rb * 4 + i) * (NB / SG) * 64 + jj * 16;
+      cdst[q] = sm0 + OS + i * 64 + jj * 16;
+    } else if (c < NW16 + 272) {
+      const int tok = (c - NW16 - 16) >> 1, jj = (c - NW16 - 16) & 1;
+      cval[q] = t0 + tok < ntok;
+      csrc[q] = xq + (u64)(cval[q] ? t0 + tok : 0) * K + jj * 16;
+      cdst[q] = sm0 + OX + tok * 32 + jj * 16;
+    } else {
+      // scales of 4 tokens (past ntok: whatever the buffer holds, not stored; the
+      // buffer has PF >= t0 + 128 columns only if PF is a multiple of 128, so clamp)
+      const int jj = c - NW16 - 272;
+      csrc[q] = (const u8*)XQS + (u64)min(t0 + jj * 4, PF - 4) * 4;
+      cdst[q] = sm0 + OD + jj * 16;
+    }
+  }
+  auto load = [&](int st, int kb0) {
+#pragma unroll
+    for (int j = 0; j < KS; ++j) {
+      const int kb = kb0 + j;
+      const bool conv = (kb + 1) % SG == 0 || (kb + 1) % XG == 0;
+#pragma unroll
+      for (int q = 0; q < NCT; ++q) {
+        const int k = ckind[q];
+        if (k == 4 || ((k == 1 || k == 3) && !conv)) continue;
+        const u64 off = k == 0 ? (u64)kb * RGB : k == 1 ? (u64)(kb / SG) * 64 : k == 2 ? (u64)kb * 32 : (u64)(kb / XG) * PF * 4;
+        const u32 d = cdst[q] + st * SB + j * (k == 0 ? 4 * RGB : k == 1 ? 256 : k == 2 ? 4096 : 512);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(csrc[q] + off), "r"(cval[q] ? 16 : 0) : "memory");
+      }
+    }
+  };
+#pragma unroll
+  for (int st = 0; st < ST - 1; ++st) {
+    if (st * KS < NB) load(st, st * KS);
+    cp_commit();
+  }
+  float acc[2][8][4];
+  int ci[2][8][4];
+#pragma unroll
+  for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.f, ci[mt][nt][i] = W8_BIAS;
+#if WQ
+  const float cbs = WB == 3 ? WCB3_S : WB == 2 ? WCB2_S : 1.f;
+#else
+  const float cbs = 1.f;
+#endif
+  for (int kb0 = 0; kb0 < NB; kb0 += KS) {
+    cp_wait<ST - 2>();
+    __syncthreads();
+    {
+      const int nk = kb0 + (ST - 1) * KS;
+      if (nk < NB) load((nk / KS) % ST, nk);
+      cp_commit();
+    }
+    const u8* sb = sm + ((kb0 / KS) % ST) * SB;
+#pragma unroll
+    for (int j = 0; j < KS; ++j) {
+      const int kb = kb0 + j;
+      u32 a8[2][4], fw[4];
+      if constexpr (WB == 0) {
+        const v4 q = *(const v4*)(sb + j * 4 * RGB + rg * 512 + lane * 16);
+#pragma unroll
+        for (int f = 0; f < 4; ++f) fw[f] = q.v[f];
+      } else {
+#if WQ
+        u32 w[WB];
+#pragma unroll
+        for (int bb = 0; bb < WB; ++bb) w[bb] = *(const u32*)(sb + j * 4 * RGB + rg * RGB + (bb * 32 + lane) * 4);
+        chunk_nibs<WB>(w, fw);
+#endif
+      }
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        if constexpr (WB == 0) {
+          q4_s8(fw[2 * mt], a8[mt][0], a8[mt][1]);
+          q4_s8(fw[2 * mt + 1], a8[mt][2], a8[mt][3]);
+        } else {
+#if WQ
+          cb_s8<WB>(fw[2 * mt], a8[mt][0], a8[mt][1]);
+          cb_s8<WB>(fw[2 * mt + 1], a8[mt][2], a8[mt][3]);
+#endif
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const uint2 b = *(const uint2*)(sb + OX + j * 4096 + (tb + nt * 8 + g) * 32 + t * 8);
+        mma_s8(ci[0][nt], a8[0], b.x, b.y);
+        mma_s8(ci[1][nt], a8[1], b.x, b.y);
+      }
+      if ((kb + 1) % SG == 0 || (kb + 1) % XG == 0) {
+        const uint2 sc = *(const uint2*)(sb + OS + j * 256 + rg * 64 + g * 8);
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          const float2 dx = *(const float2*)(sb + OD + j * 512 + (tb + nt * 8 + 2 * t) * 4);
+#pragma unroll
+          for (int mt = 0; mt < 2; ++mt) {
+            const u32 sx = mt ? sc.y : sc.x;
+            const float dg = lo_f(sx) * cbs, dg8 = hi_f(sx) * cbs;
+            acc[mt][nt][0] = fmaf(w8_f(ci[mt][nt][0]), dg * dx.x, acc[mt][nt][0]);
+            acc[mt][nt][1] = fmaf(w8_f(ci[mt][nt][1]), dg * dx.y, acc[mt][nt][1]);
+            acc[mt][nt][2] = fmaf(w8_f(ci[mt][nt][2]), dg8 * dx.x, acc[mt][nt][2]);
+            acc[mt][nt][3] = fmaf(w8_f(ci[mt][nt][3]), dg8 * dx.y, acc[mt][nt][3]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) ci[mt][nt][i] = W8_BIAS;
+          }
+        }
+      }
+    }
+  }
+  cp_wait<0>();
+  __syncthreads();
+  float* tile = (float*)sm;
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    if ((warp >> 2) == h) {
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int row = rg * 32 + mt * 16 + g + ((i & 2) ? 8 : 0), tok = nt * 8 + 2 * t + (i & 1);
+            tile[row * PF_TS + tok] = acc[mt][nt][i];
+          }
+    }
+    __syncthreads();
+    epi(tile, h);
+    __syncthreads();
+  }
+}
+template <int K, int SET, class E>
+FI void w8_gemm2_l(const u8* __restrict__ wq, const u8* __restrict__ ws, int b, const u8* __restrict__ xq, int ntok, u8* sm, E epi) {
+  constexpr int L = WLast<SET>::v;
+  if constexpr ((SET & 8) != 0 && L != 3) {
+    if (b == 3) return w8_gemm2<K, 3>(wq, ws, xq, ntok, sm, epi);
+  }
+  if constexpr ((SET & 4) != 0 && L != 2) {
+    if (b == 2) return w8_gemm2<K, 2>(wq, ws, xq, ntok, sm, epi);
+  }
+  w8_gemm2<K, L>(wq, ws, xq, ntok, sm, epi);
+}
+#define W8_GEMM2(K, layer, i, nt, sm, epi) w8_gemm2_l<K, WSET##i>(WQS(layer, i), WSD(layer, i), WBITS(layer, i), (const u8*)XQB, nt, sm, epi)
+#endif
 // Quantise the first nt rows of an fp16 activation buffer (K inputs in the permuted
 // layout) to int8, one scale per token and group of 32 XG inputs: XQB [token][K] in
 // the same order, XQS [group][PF] (a group of zeros gets scale 0).  A warp per group,
 // lane l taking elements l, l + 32, ... (coalesced); groups of more than 8 k blocks
 // read the inputs twice instead of keeping them in registers.
-template <int K>
+template <int K, int QM>
 FI void q8_rows(const h16* __restrict__ src, int nt) {
   constexpr int GS = 32 * XG, NG = K / GS, R = XG <= 8 ? XG : 1;
   const int m = blockIdx.x;
@@ -1708,14 +1965,14 @@ FI void q8_rows(const h16* __restrict__ src, int nt) {
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(~0u, amax, o));
-    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+    const float inv = amax > 0.f ? (float)QM / amax : 0.f;
     u8* q = (u8*)XQB + (u64)m * K + gi * GS + lane;
 #pragma unroll
     for (int i = 0; i < XG; ++i) {
       const float x = R == XG ? v[i < R ? i : 0] : h2f(p[i * 32]);
       q[i * 32] = (u8)__float2int_rn(x * inv);
     }
-    if (lane == 0) ((float*)XQS)[(u64)gi * PF + m] = amax / 127.f;
+    if (lane == 0) ((float*)XQS)[(u64)gi * PF + m] = amax / (float)QM;
   }
 }
 #endif
@@ -2211,6 +2468,34 @@ extern "C" __global__ void __launch_bounds__(256) k_pembed(int dyn) {
   for (int i = threadIdx.x; i < D; i += blockDim.x) x[i] = h2f(row[i]);
 #endif
 }
+#if PF_I8 && W8_V2
+// 128-token blocks (w8_gemm2): the epilogue runs per half of 64 tokens
+#define PK_EPI(call) [&](const float* tile, int h) { const int tt = t0 + 64 * h; if (tt < nt) { const int n64 = min(64, nt - tt); call; } }
+extern "C" __global__ void __launch_bounds__(256, 1) k_pqkv(int layer, int dyn) {
+  extern __shared__ __align__(16) u8 sm[];
+  const int nt = pf_ntok(dyn), t0 = blockIdx.x * 128;
+  if (t0 >= nt) return;
+  W8_GEMM2(D, layer, 0, nt, sm, PK_EPI(epi_qkv(tile, 128, PF_TS, n64, blockIdx.y * 128, tt, layer, false)));
+}
+extern "C" __global__ void __launch_bounds__(256, 1) k_pwo(int layer, int dyn) {
+  extern __shared__ __align__(16) u8 sm[];
+  const int nt = pf_ntok(dyn), t0 = blockIdx.x * 128;
+  if (t0 >= nt) return;
+  W8_GEMM2(NQ, layer, 1, nt, sm, PK_EPI(epi_resid(tile, 128, PF_TS, n64, blockIdx.y * 128, tt)));
+}
+extern "C" __global__ void __launch_bounds__(256, 1) k_pgu(int layer, int dyn) {
+  extern __shared__ __align__(16) u8 sm[];
+  const int nt = pf_ntok(dyn), t0 = blockIdx.x * 128;
+  if (t0 >= nt) return;
+  W8_GEMM2(D, layer, 2, nt, sm, PK_EPI(epi_swiglu(tile, 128, PF_TS, n64, blockIdx.y * 128, tt)));
+}
+extern "C" __global__ void __launch_bounds__(256, 1) k_pdn(int layer, int dyn) {
+  extern __shared__ __align__(16) u8 sm[];
+  const int nt = pf_ntok(dyn), t0 = blockIdx.x * 128;
+  if (t0 >= nt) return;
+  W8_GEMM2(FFN, layer, 3, nt, sm, PK_EPI(epi_resid(tile, 128, PF_TS, n64, blockIdx.y * 128, tt)));
+}
+#else
 extern "C" __global__ void __launch_bounds__(256) k_pqkv(int layer, int dyn) {
   __shared__ __align__(16) u8 sm[PF_SMEM];
   const int nt = pf_ntok(dyn), t0 = blockIdx.x * 64;
@@ -2255,15 +2540,17 @@ extern "C" __global__ void __launch_bounds__(256) k_pdn(int layer, int dyn) {
 #endif
   epi_resid((const float*)sm, 128, PF_TS, min(64, nt - t0), blockIdx.y * 128, t0);
 }
+#endif
 extern "C" __global__ void __launch_bounds__(G * 32) k_pattn(int layer, int dyn) { attn_pf_body(layer, pf_ntok(dyn)); }
 #if PF_I8
 // int8 activations of a prefill GEMM: which = 0 XH (D), 1 AOH (NQ), 2 HBH (FFN); the
 // first pf_ntok(dyn) rows (dyn >= 0) or the first -dyn rows (wide batched steps)
 extern "C" __global__ void __launch_bounds__(256) k_q8(int which, int dyn) {
   const int nt = dyn < 0 ? -dyn : pf_ntok(dyn);
-  if (which == 0) q8_rows<D>((const h16*)XH, nt);
-  else if (which == 1) q8_rows<NQ>((const h16*)AOH, nt);
-  else q8_rows<FFN>((const h16*)HBH, nt);
+  // (A_QMAX*: experiment, 7 simulates int4 activations of qkv/gate-up, o, down)
+  if (which == 0) q8_rows<D, A_QMAX>((const h16*)XH, nt);
+  else if (which == 1) q8_rows<NQ, A_QMAX_O>((const h16*)AOH, nt);
+  else q8_rows<FFN, A_QMAX_DN>((const h16*)HBH, nt);
 }
 #define PGEMM(K, layer, i, xh, nt, sm) W8_GEMM(K, layer, i, nt, sm)
 #else

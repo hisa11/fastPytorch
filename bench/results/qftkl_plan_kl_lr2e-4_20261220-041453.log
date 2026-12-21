@@ -1,0 +1,12 @@
+teacher: top 64 of the Q4_0 model on 36 windows (81.4 s), mean mass outside 0.0217
+student loaded (117.0 s, device 5.27 GB)
+[ 149.8 s] step 0: validation kl 0.10399  (device peak 6.45 GB)
+[ 464.8 s] step 8 (epoch 1): train kl 0.04586, validation kl 0.10181  *  (device peak 6.67 GB)
+[ 781.2 s] step 16 (epoch 1): train kl 0.05773, validation kl 0.09867  *  (device peak 6.67 GB)
+[1099.5 s] step 24 (epoch 1): train kl 0.04942, validation kl 0.09767  *  (device peak 6.67 GB)
+[1414.8 s] step 32 (epoch 1): train kl 0.04497, validation kl 0.09813  (device peak 6.67 GB)
+[1729.8 s] step 40 (epoch 2): train kl 0.03547, validation kl 0.09715  *  (device peak 6.67 GB)
+[2047.0 s] step 48 (epoch 2): train kl 0.03401, validation kl 0.09691  *  (device peak 6.67 GB)
+[2361.9 s] step 56 (epoch 2): train kl 0.03160, validation kl 0.09645  *  (device peak 6.67 GB)
+[2679.1 s] step 64 (epoch 2): train kl 0.03922, validation kl 0.09600  *  (device peak 6.67 GB)
+best validation kl 0.09600 at step 64 (45.2 min); wrote models/q/plan_kl_qftkl.fptq

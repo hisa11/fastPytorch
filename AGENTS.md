@@ -17,6 +17,7 @@ Rust 製の推論ランタイムの研究（外部クレート 0）。PyTorch ea
 - `bench/` PyTorch ベースラインと比較スクリプト（Python は `.venv/bin/python`）
 - `tests/` f64 参照実装との一致、`run()` のゼロアロケーション
 - `docs/REPORT.md` 研究ログ（日本語）。詳細は各 `docs/*.md`
+- `docs/HANDOFF.md` 引き継ぎメモ（環境の作り直し、現状、次にやること）。新しい環境で作業を始めるときは最初に読む
 
 ## 守ること（不変条件）
 
